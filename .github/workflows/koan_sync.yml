@@ -1,0 +1,124 @@
+name: "koan: sync with GPUI"
+# Weekly, and on demand: `main` follows zed-industries/gpui's main exactly,
+# then `main` is merged into `koan` (never rebased) and the merge is tested.
+# A conflict or a red test opens an issue on radiosilence/koan naming the
+# commits involved, and nothing is pushed to `koan`.
+#
+# Secrets:
+#   FORK_TOKEN    contents and workflows write on this repository. A push
+#                 with the job's own token would not start `koan: CI`, and a
+#                 merge bringing upstream's workflow changes needs the
+#                 workflows scope.
+#   KOAN_TOKEN    issues on radiosilence/koan
+on:
+  schedule:
+    - cron: "0 3 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  group: koan-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: https://github.com/zed-industries/gpui
+  KOAN: radiosilence/koan
+
+jobs:
+  sync:
+    name: Sync
+    if: github.repository == 'radiosilence/gpui'
+    # Linux only: the Apple crates are checked by `koan: CI` on the push this
+    # makes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: koan
+          fetch-depth: 0
+          token: ${{ secrets.FORK_TOKEN }}
+      - uses: ./.github/actions/linux-deps
+
+      - name: Update main from upstream
+        id: main
+        run: |
+          set -euo pipefail
+          git config user.name "gpui-koan"
+          git config user.email "gpui-koan@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+          # `main` is a mirror, so this is always a fast-forward.
+          git push origin FETCH_HEAD:refs/heads/main
+          echo "upstream=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge main into koan
+        id: merge
+        env:
+          UPSTREAM_HEAD: ${{ steps.main.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor "$UPSTREAM_HEAD" HEAD; then
+            echo "koan already holds upstream's main"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge upstream's main into koan" "$UPSTREAM_HEAD"; then
+            files=$(git diff --name-only --diff-filter=U)
+            {
+              echo "report<<EOF"
+              echo "The merge of GPUI's main (${UPSTREAM_HEAD:0:12}) into koan conflicts in:"
+              echo
+              echo "$files" | sed 's/^/- /'
+              echo
+              echo "The commits on each side touching them:"
+              echo
+              echo "$files" | xargs git log --oneline --no-merges HEAD...MERGE_HEAD -- | sed 's/^/- /'
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            git merge --abort
+            exit 1
+          fi
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Test the merge
+        id: test
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          UPSTREAM_HEAD: ${{ steps.main.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          if ! cargo test -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu 2>&1 | tee "$RUNNER_TEMP/test.log"; then
+            {
+              echo "report<<EOF"
+              echo "The merge of GPUI's main into koan fails its tests. koan's own commits:"
+              echo
+              git log --oneline --no-merges "$UPSTREAM_HEAD..HEAD" | sed 's/^/- /'
+              echo
+              echo "Failing:"
+              echo
+              { grep -E '^(test .* FAILED|error(\[|:))' "$RUNNER_TEMP/test.log" || true; } | head -20 | sed 's/^/- /'
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Push koan
+        if: steps.merge.outputs.merged == 'true'
+        run: git push origin HEAD:koan
+
+      - name: Report
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.KOAN_TOKEN }}
+          REPORT: ${{ steps.merge.outputs.report || steps.test.outputs.report }}
+        run: |
+          gh issue create -R "$KOAN" --label gpui \
+            --title "gpui-koan: GPUI's main does not merge into koan" \
+            --body "${REPORT:-The sync failed before the merge was tested.}
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          koan was not pushed."

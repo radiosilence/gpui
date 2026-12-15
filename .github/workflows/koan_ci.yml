@@ -1,0 +1,56 @@
+name: "koan: CI"
+# Tests koan's branch on every push and pull request to it. Upstream's own
+# workflows name the crates as upstream does, and `koan` renames them to
+# gpui-koan-*, so they are disabled on this fork.
+on:
+  push:
+    branches: [koan]
+  pull_request:
+    branches: [koan]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: Linux
+    if: github.repository == 'radiosilence/gpui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/koan' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu
+
+  apple:
+    name: macOS and iOS
+    if: github.repository == 'radiosilence/gpui'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/koan' }}
+      - run: cargo test --locked -p gpui-koan-apple -p gpui-koan-macos --features gpui-koan-macos/runtime_shaders
+      - name: Check iOS
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui-koan-ios --target aarch64-apple-ios-sim --features runtime_shaders
