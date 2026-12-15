@@ -90,7 +90,7 @@ jobs:
           UPSTREAM_HEAD: ${{ steps.main.outputs.upstream }}
         run: |
           set -euo pipefail
-          if ! cargo test -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu 2>&1 | tee "$RUNNER_TEMP/test.log"; then
+          if ! cargo test -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu -p gpui-koan-platform --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"; then
             {
               echo "report<<EOF"
               echo "The merge of GPUI's main into koan fails its tests. koan's own commits:"

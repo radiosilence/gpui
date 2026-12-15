@@ -35,7 +35,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/koan' }}
       - run: cargo fmt --all -- --check
-      - run: cargo test --locked -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu
+      - run: cargo test --locked -p gpui-koan -p gpui-koan-linux -p gpui-koan-wgpu -p gpui-koan-platform --no-fail-fast
 
   apple:
     name: macOS and iOS
