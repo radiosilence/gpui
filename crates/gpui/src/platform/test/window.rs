@@ -1,10 +1,11 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    FrameCadence, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay,
+    TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
+    WindowVisibility,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -56,6 +57,9 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    frame_cadence: Option<FrameCadence>,
+    presents: usize,
+    presents_shaders: bool,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -156,6 +160,9 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            frame_cadence: None,
+            presents: 0,
+            presents_shaders: false,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -349,6 +356,12 @@ impl TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
+    /// Makes the window answer [`PlatformWindow::presents_shaders`] with
+    /// `presents`, as a platform presenting moving shaders itself would.
+    pub fn set_presents_shaders(&self, presents: bool) {
+        self.0.lock().presents_shaders = presents;
+    }
+
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
         let mut lock = self.0.lock();
         lock.decorations = decorations;
@@ -363,6 +376,18 @@ impl TestWindow {
     /// Returns how many times this window's frame waker has been invoked.
     pub fn frame_wake_count(&self) -> usize {
         self.0.lock().frame_wake_count.get()
+    }
+
+    /// The cadence the window's last frame asked its platform for, if a
+    /// frame has been made.
+    pub fn frame_cadence(&self) -> Option<FrameCadence> {
+        self.0.lock().frame_cadence
+    }
+
+    /// How many presents the window has made: frames drawn, and the last
+    /// frame presented again.
+    pub fn present_count(&self) -> usize {
+        self.0.lock().presents
     }
 
     /// Delivers a frame request to the window, as the platform's frame source
@@ -707,6 +732,14 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    fn presents_shaders(&self) -> bool {
+        self.0.lock().presents_shaders
+    }
+
+    fn set_frame_cadence(&self, cadence: FrameCadence) {
+        self.0.lock().frame_cadence = Some(cadence);
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
     }
@@ -795,6 +828,7 @@ impl PlatformWindow for TestWindow {
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
+        state.presents += 1;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
@@ -815,6 +849,19 @@ impl PlatformWindow for TestWindow {
             renderer.render_scene_to_image(scene, device_size)
         } else {
             anyhow::bail!("render_to_image not available: no HeadlessRenderer configured")
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn compose_to_image(&self, scene: &Scene, presents: usize) -> anyhow::Result<crate::BgraImage> {
+        let scale_factor = self.scale_factor();
+        let mut state = self.0.lock();
+        let size = state.bounds.size;
+        if let Some(renderer) = &mut state.renderer {
+            let device_size: Size<DevicePixels> = size.to_device_pixels(scale_factor);
+            renderer.compose_scene_to_image(scene, device_size, presents)
+        } else {
+            anyhow::bail!("compose_to_image not available: no HeadlessRenderer configured")
         }
     }
 

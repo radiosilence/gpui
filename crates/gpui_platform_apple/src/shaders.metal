@@ -6,6 +6,7 @@ using namespace metal;
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
 float4 hsla_to_rgba(Hsla hsla);
+float4 dynamic_rgba(Hsla hsla, constant float4 *colors);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);
 float4 srgb_to_oklab(float4 color);
@@ -49,7 +50,8 @@ struct PreparedBackground {
   uint tag [[flat]];
 };
 
-PreparedBackground prepare_background(Background background);
+PreparedBackground prepare_background(Background background,
+                                      constant float4 *dynamic_colors);
 float dither_offset(float2 position);
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position);
@@ -70,9 +72,11 @@ float quad_depth(uint quad_id, float depth_scale) {
   return saturate(float(quad_id + 1u) * depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Opaque rectangles are drawn by the opaque pass instead of the quad pass,
+// those of the first `opaque_count` quads it draws.
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
+         quad.background.solid.h < 2.0 &&
          !has_rounded_corners(quad.corner_radii) &&
          !has_border(quad.border_widths);
 }
@@ -82,9 +86,11 @@ vertex QuadFragmentInput quad_vertex(
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]],
+    constant uint *opaque_count [[buffer(QuadInputIndex_QuadCount)]],
+    constant float4 *dynamic_colors [[buffer(20)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (quad_id < *opaque_count && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -96,9 +102,9 @@ vertex QuadFragmentInput quad_vertex(
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
-  float4 border_color = hsla_to_rgba(quad.border_color);
+  float4 border_color = dynamic_rgba(quad.border_color, dynamic_colors);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
-  PreparedBackground background = prepare_background(quad.background);
+  PreparedBackground background = prepare_background(quad.background, dynamic_colors);
 
   return QuadFragmentInput{
       quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
@@ -556,7 +562,8 @@ vertex ShadowFragmentInput shadow_vertex(
     uint vertex_id [[vertex_id]], uint shadow_id [[instance_id]],
     constant Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant float4 *dynamic_colors [[buffer(20)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
@@ -564,7 +571,7 @@ vertex ShadowFragmentInput shadow_vertex(
       clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  float4 color = hsla_to_rgba(shadow.color);
+  float4 color = dynamic_rgba(shadow.color, dynamic_colors);
   PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
       float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
       shadow.shape_corner_radii, shadow.blur_radius);
@@ -620,14 +627,15 @@ vertex UnderlineFragmentInput underline_vertex(
     uint vertex_id [[vertex_id]], uint underline_id [[instance_id]],
     constant Underline *underlines [[buffer(UnderlineInputIndex_Underlines)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant float4 *dynamic_colors [[buffer(20)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Underline underline = underlines[underline_id];
   ClippedVertex clipped = clip_to_mask(unit_vertex, underline.bounds,
                                        underline.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  float4 color = hsla_to_rgba(underline.color);
+  float4 color = dynamic_rgba(underline.color, dynamic_colors);
   return UnderlineFragmentInput{
       device_position,
       color,
@@ -679,7 +687,8 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
-    [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
+    [[buffer(SpriteInputIndex_AtlasTextureSize)]],
+    constant float4 *dynamic_colors [[buffer(20)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   MonochromeSprite sprite = sprites[sprite_id];
   float4 device_position =
@@ -687,7 +696,7 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                  sprite.content_mask.bounds, sprite.transformation);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
-  float4 color = hsla_to_rgba(sprite.color);
+  float4 color = dynamic_rgba(sprite.color, dynamic_colors);
   return MonochromeSpriteFragmentInput{
       device_position,
       tile_position,
@@ -787,7 +796,8 @@ vertex PathTileFragmentInput path_tile_vertex(
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
     constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant float4 *dynamic_colors [[buffer(20)]]) {
   PathTile tile = tiles[tile_id];
   PathPaint paint = paints[tile.paint];
 
@@ -809,7 +819,7 @@ vertex PathTileFragmentInput path_tile_vertex(
       tile_id,
       float4(tile.curves_top_left.x, tile.curves_top_left.y,
              tile.curves_bottom_right.x, tile.curves_bottom_right.y),
-      prepare_background(paint.color)};
+      prepare_background(paint.color, dynamic_colors)};
 }
 
 // Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
@@ -1245,14 +1255,15 @@ float4 over(float4 below, float4 above) {
   return float4(premultiplied / (alpha == 0.0 ? 1.0 : alpha), alpha);
 }
 
-PreparedBackground prepare_background(Background background) {
+PreparedBackground prepare_background(Background background,
+                                      constant float4 *dynamic_colors) {
   PreparedBackground prepared;
   prepared.tag = background.tag;
   prepared.color1 = float4(0.0);
 
   if (background.tag == 1u) {
-    prepared.color0 = hsla_to_rgba(background.colors[0].color);
-    prepared.color1 = hsla_to_rgba(background.colors[1].color);
+    prepared.color0 = dynamic_rgba(background.colors[0].color, dynamic_colors);
+    prepared.color1 = dynamic_rgba(background.colors[1].color, dynamic_colors);
     // Interpolating in Oklab means converting the endpoints once rather
     // than at every stop evaluation.
     if (background.color_space == 1u) {
@@ -1260,7 +1271,7 @@ PreparedBackground prepare_background(Background background) {
       prepared.color1 = srgb_to_oklab(prepared.color1);
     }
   } else {
-    prepared.color0 = hsla_to_rgba(background.solid);
+    prepared.color0 = dynamic_rgba(background.solid, dynamic_colors);
   }
 
   return prepared;
@@ -1371,4 +1382,15 @@ bool has_border(Edges_ScaledPixels border_widths) {
 
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+}
+
+// A colour whose hue is 2 or more names entry `hue - 2` of the dynamic
+// colour table at buffer 20, its alpha scaling the entry's.
+float4 dynamic_rgba(Hsla hsla, constant float4 *colors) {
+  if (hsla.h < 2.0) {
+    return hsla_to_rgba(hsla);
+  }
+  float4 color = colors[min(uint(hsla.h - 2.0), 254u)];
+  color.a *= hsla.a;
+  return color;
 }

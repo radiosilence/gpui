@@ -1,5 +1,5 @@
 [package]
-name = "gpui_renderer_d3d11"
+name = "gpui-koan-d3d11"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -12,6 +12,7 @@ readme = "README.md"
 workspace = true
 
 [lib]
+name = "gpui_renderer_d3d11"
 path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 

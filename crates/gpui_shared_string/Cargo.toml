@@ -1,5 +1,5 @@
 [package]
-name = "gpui_shared_string"
+name = "gpui-koan-shared-string"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [lib]
+name = "gpui_shared_string"
 path = "gpui_shared_string.rs"
 test = false
 doctest = false

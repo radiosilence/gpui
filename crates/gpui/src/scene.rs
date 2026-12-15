@@ -10,15 +10,21 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation,
-    TransformationMatrix, path::PathTiles,
+    TransformationMatrix, path::PathTiles, point,
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
+
+/// The largest layer group texture made to the group's size, in device
+/// pixels: the texture size every wgpu device supports, and less than any
+/// Metal device's. A larger group takes the window's size.
+const MAX_GROUP_EXTENT: f32 = 8192.0;
 
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
@@ -70,6 +76,51 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    pub shaders: Vec<crate::PaintShader>,
+    pub backdrop_blurs: Vec<BackdropBlur>,
+    /// Which drawn frame this scene holds, so a renderer can tell a
+    /// re-present of the same frame from a new one.
+    pub generation: u64,
+    /// When the present being made of this scene is expected to reach the
+    /// screen: what its shaders reckon their time at. `None` for now.
+    pub present_at: Option<gpui_scheduler::Instant>,
+    /// The scene as layers its shaders are drawn between, so a re-present
+    /// composes them rather than drawing the whole scene; `None` where the
+    /// shaders cannot be drawn apart from the rest.
+    pub shader_layers: Option<Box<ShaderLayers>>,
+    /// What was painted inside each layer group, as a scene of its own that
+    /// a renderer draws into a texture for the group's shader to compose.
+    pub layer_groups: Vec<Scene>,
+    /// Where each group's content lies, when its texture is the size of the
+    /// shader composing it and its content is moved to its origin; `None`
+    /// for one drawn the window's size, as a group holding paths is (their
+    /// intermediate texture is the window's).
+    pub layer_group_frames: Vec<Option<Bounds<ScaledPixels>>>,
+    group_stack: Vec<usize>,
+    /// The dynamic colours this scene's primitives are drawn in, layer
+    /// groups' included, so a renderer draws again what holds one that
+    /// changed.
+    pub dynamic_colors: crate::DynamicColorSet,
+}
+
+/// A scene with shaders, split where they are drawn: `layers[0]` first, then
+/// the shaders of `groups[0]` (a range of `Scene::shaders`), then
+/// `layers[1]`, and so on, `layers` one longer than `groups`. Each layer
+/// holds the scene's other primitives drawn between those shaders, with
+/// their orders, ready for a renderer to draw into a texture of its own.
+///
+/// A backdrop blur is a group of its own, with no shaders: what is composed
+/// by then is blurred under it at each present, so it follows the shaders
+/// drawn before it.
+#[derive(Default)]
+pub struct ShaderLayers {
+    /// The primitives drawn before, between and after the groups.
+    pub layers: Vec<Scene>,
+    /// Each group's shaders, as a range of `Scene::shaders`.
+    pub groups: Vec<Range<usize>>,
+    /// The backdrop blur each group is, as an index into
+    /// `Scene::backdrop_blurs`; `None` for a group of shaders.
+    pub blurs: Vec<Option<usize>>,
 }
 
 #[expect(missing_docs)]
@@ -87,6 +138,12 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.shaders.clear();
+        self.backdrop_blurs.clear();
+        self.layer_groups.clear();
+        self.layer_group_frames.clear();
+        self.group_stack.clear();
+        self.dynamic_colors = Default::default();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -100,7 +157,13 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        if self.try_insert_primitive(sprite.into()) {
+        // A layer group's texture is drawn again only when it changes, so a
+        // sprite in one is drawn where it stands.
+        if !self.group_stack.is_empty() {
+            self.insert_primitive(sprite);
+            return;
+        }
+        if self.try_insert_primitive(sprite.into(), PaintOperation::Primitive) {
             self.animations.push(animation);
         }
     }
@@ -131,6 +194,182 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+        // The sprites moved: a new frame to a renderer, its shader layers
+        // split again from them.
+        if !self.animations.is_empty() {
+            self.generation = next_generation();
+            if self.shader_layers.is_some() {
+                self.shader_layers = self.plan_shader_layers().map(Box::new);
+            }
+        }
+    }
+
+    /// The dynamic colours the primitives are drawn in.
+    fn collect_dynamic_colors(&self) -> crate::DynamicColorSet {
+        let mut set = crate::DynamicColorSet::default();
+        for quad in &self.quads {
+            set.note(&quad.border_color);
+            set.note(&quad.background.solid);
+            for stop in &quad.background.colors {
+                set.note(&stop.color);
+            }
+        }
+        for shadow in &self.shadows {
+            set.note(&shadow.color);
+        }
+        for underline in &self.underlines {
+            set.note(&underline.color);
+        }
+        for sprite in &self.monochrome_sprites {
+            set.note(&sprite.color);
+        }
+        for sprite in &self.subpixel_sprites {
+            set.note(&sprite.color);
+        }
+        for path in &self.paths {
+            set.note(&path.paint.color.solid);
+        }
+        set
+    }
+
+    /// When the present being made of this scene is expected to reach the
+    /// screen: what its shaders reckon their time at.
+    pub fn present_time(&self) -> gpui_scheduler::Instant {
+        self.present_at.unwrap_or_else(gpui_scheduler::Instant::now)
+    }
+
+    /// Whether a shader on screen asks for the window to present every
+    /// refresh at `now`.
+    pub fn has_live_shaders(&self, now: gpui_scheduler::Instant) -> bool {
+        self.shaders
+            .iter()
+            .any(|shader| shader.uniforms.is_live(now))
+            || self
+                .layer_groups
+                .iter()
+                .any(|group| group.has_live_shaders(now))
+    }
+
+    /// Whether group `group`, held from an earlier present, is drawn again
+    /// at the present at `now`: while a shader in it is live, once more after
+    /// they stop so the last value lands, when a dynamic colour it is drawn
+    /// in changed (`changed`), and when a group nested in it was drawn
+    /// again. `was_moving` is the group's from the last present, updated
+    /// here; `redrawn` holds the groups drawn this present.
+    pub fn layer_group_stale(
+        &self,
+        group: usize,
+        now: gpui_scheduler::Instant,
+        changed: &crate::DynamicColorSet,
+        was_moving: &mut bool,
+        redrawn: &[bool],
+    ) -> bool {
+        let Some(group) = self.layer_groups.get(group) else {
+            return false;
+        };
+        let moving = group.has_live_shaders(now);
+        let landing = std::mem::replace(was_moving, moving);
+        moving
+            || landing
+            || group.dynamic_colors.intersects(changed)
+            || group.shaders.iter().any(|shader| {
+                shader
+                    .group
+                    .is_some_and(|nested| redrawn.get(nested).copied().unwrap_or(false))
+            })
+    }
+
+    /// Every primitive moved by `(dx, dy)`, its clip with it: a layer
+    /// group's content to its texture's origin.
+    pub fn offset(&mut self, dx: ScaledPixels, dy: ScaledPixels) {
+        let by = |b: &mut Bounds<ScaledPixels>| {
+            b.origin.x += dx;
+            b.origin.y += dy;
+        };
+        for quad in &mut self.quads {
+            by(&mut quad.bounds);
+            by(&mut quad.content_mask.bounds);
+        }
+        for shadow in &mut self.shadows {
+            by(&mut shadow.bounds);
+            by(&mut shadow.content_mask.bounds);
+            by(&mut shadow.shape_bounds);
+        }
+        for underline in &mut self.underlines {
+            by(&mut underline.bounds);
+            by(&mut underline.content_mask.bounds);
+        }
+        for sprite in &mut self.monochrome_sprites {
+            by(&mut sprite.bounds);
+            by(&mut sprite.content_mask.bounds);
+        }
+        for sprite in &mut self.subpixel_sprites {
+            by(&mut sprite.bounds);
+            by(&mut sprite.content_mask.bounds);
+        }
+        for sprite in &mut self.polychrome_sprites {
+            by(&mut sprite.bounds);
+            by(&mut sprite.content_mask.bounds);
+        }
+        for surface in &mut self.surfaces {
+            by(&mut surface.bounds);
+            by(&mut surface.content_mask.bounds);
+        }
+        for shader in &mut self.shaders {
+            by(&mut shader.bounds);
+            by(&mut shader.content_mask.bounds);
+        }
+        for blur in &mut self.backdrop_blurs {
+            by(&mut blur.bounds);
+            by(&mut blur.content_mask.bounds);
+        }
+        // A group holding paths is drawn the window's size, never moved.
+        debug_assert!(self.paths.is_empty(), "paths are not offset");
+    }
+
+    /// Whether a present at `now` would show something a shader on screen
+    /// asks to be shown, layer groups' included: its uniforms changed, or it
+    /// moves and its pacing lets it present ([`crate::ShaderUniforms::wants_present`]).
+    /// Takes nothing.
+    pub fn wants_shader_present(&self, now: gpui_scheduler::Instant) -> bool {
+        self.shaders
+            .iter()
+            .any(|shader| shader.uniforms.wants_present(now))
+            || self
+                .layer_groups
+                .iter()
+                .any(|group| group.wants_shader_present(now))
+    }
+
+    /// How long the window may wait for its next present for the shaders on
+    /// screen at `now`, layer groups' included: the shortest
+    /// [`crate::ShaderUniforms::present_cadence`] among them, and `None`
+    /// while all rest.
+    pub fn shader_cadence(&self, now: gpui_scheduler::Instant) -> Option<Duration> {
+        self.shaders
+            .iter()
+            .filter_map(|shader| shader.uniforms.present_cadence(now))
+            .chain(
+                self.layer_groups
+                    .iter()
+                    .filter_map(|group| group.shader_cadence(now)),
+            )
+            .min()
+    }
+
+    /// Takes what the present being made at `now` shows of every shader,
+    /// layer groups' included ([`crate::ShaderUniforms::take_present`]), so
+    /// each one's change is taken once. Whether it showed something one of
+    /// them asked for.
+    pub fn take_shader_present(&self, now: gpui_scheduler::Instant) -> bool {
+        let groups = self
+            .layer_groups
+            .iter()
+            .fold(false, |any, group| group.take_shader_present(now) | any);
+        self.shaders
+            .iter()
+            .fold(false, |any, shader| shader.uniforms.take_present(now) | any)
+            | groups
     }
 
     pub fn len(&self) -> usize {
@@ -187,8 +426,8 @@ impl Scene {
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for range in layer.primitives {
             for operation in &paint_operations[range] {
-                if let PaintOperation::Primitive(primitive) = operation {
-                    self.push_primitive(primitive, order);
+                if let Some(primitive) = operation.primitive() {
+                    self.push_primitive(&primitive, order);
                 }
             }
         }
@@ -207,7 +446,7 @@ impl Scene {
     ) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &paint_operations[index] else {
+            let Some(primitive) = paint_operations[index].primitive() else {
                 continue;
             };
             if primitive.kind() == PrimitiveKind::NativeView {
@@ -221,16 +460,16 @@ impl Scene {
         self.insert_layer_part(&part);
     }
 
-    fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
+    fn insert_layer_part(&mut self, primitives: &[Cow<'_, Primitive>]) {
         let Some(first) = primitives.first() else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.ordered_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join(&primitive.ordered_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -243,20 +482,33 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(primitive.into());
+        self.try_insert_primitive(primitive.into(), PaintOperation::Primitive);
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    /// `operation` records it for a cached view's replay.
+    fn try_insert_primitive(
+        &mut self,
+        primitive: Primitive,
+        operation: impl FnOnce(Primitive) -> PaintOperation,
+    ) -> bool {
+        // Painted inside a layer group: into its scene, recorded here so a
+        // cached view replays it.
+        if let Some(&group) = self.group_stack.last() {
+            self.layer_groups[group].insert_primitive(primitive.clone());
+            self.paint_operations.push(operation(primitive));
+            return true;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
 
         let kind = primitive.kind();
+        let ordered_bounds = primitive.ordered_bounds();
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = layer.bounds.join(&ordered_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
@@ -268,11 +520,10 @@ impl Scene {
         } else {
             let order = self
                 .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+                .insert(ordered_bounds, kind, kind.max_shared_kind());
             self.push_primitive(&primitive, order);
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.paint_operations.push(operation(primitive));
         true
     }
 
@@ -308,6 +559,57 @@ impl Scene {
                 order,
                 ..*native_view
             }),
+            Primitive::Shader(shader) => {
+                let mut shader = shader.clone();
+                shader.order = order;
+                self.shaders.push(shader);
+            }
+            Primitive::BackdropBlur(blur) => {
+                self.backdrop_blurs.push(BackdropBlur { order, ..*blur })
+            }
+        }
+    }
+
+    /// Opens a layer group: what is painted until `pop_group` is drawn into
+    /// a texture of its own.
+    pub fn push_group(&mut self) -> usize {
+        let group = self.layer_groups.len();
+        self.layer_groups.push(Scene::default());
+        self.layer_group_frames.push(None);
+        self.group_stack.push(group);
+        self.paint_operations.push(PaintOperation::StartGroup);
+        group
+    }
+
+    /// Closes the open group, composed by `shader` sampling its texture.
+    pub fn pop_group(&mut self, mut shader: crate::PaintShader) {
+        let Some(group) = self.group_stack.pop() else {
+            return;
+        };
+        shader.group = Some(group);
+        // The texture is the visible part of the group's bounds, its content
+        // at its origin, unless it holds paths or would pass the largest
+        // texture a device is sure to make. Content outside the mask is
+        // clipped by its own masks already.
+        let frame = shader.bounds.intersect(&shader.content_mask.bounds);
+        let local = self.layer_groups[group].paths.is_empty()
+            && frame.size.width.0 <= MAX_GROUP_EXTENT
+            && frame.size.height.0 <= MAX_GROUP_EXTENT;
+        let origin = if local {
+            frame.origin
+        } else {
+            Point::default()
+        };
+        shader.group_inset = point(
+            ScaledPixels(shader.bounds.origin.x.0 - origin.x.0),
+            ScaledPixels(shader.bounds.origin.y.0 - origin.y.0),
+        );
+        self.layer_group_frames[group] = local.then_some(frame);
+        // Into the enclosing group's scene, or this one, recorded as the
+        // group's end so a replay closes the group, drawn or clipped away.
+        let end = PaintOperation::EndGroup(shader.clone());
+        if !self.try_insert_primitive(shader.into(), |_| end.clone()) {
+            self.paint_operations.push(end);
         }
     }
 
@@ -339,6 +641,14 @@ impl Scene {
                 }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
+                    operations = rest;
+                }
+                PaintOperation::StartGroup => {
+                    self.push_group();
+                    operations = rest;
+                }
+                PaintOperation::EndGroup(shader) => {
+                    self.pop_group(shader.clone());
                     operations = rest;
                 }
             }
@@ -406,6 +716,11 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.backdrop_blurs.sort_by_key(|blur| blur.order);
+        // A shader is drawn over what it was painted over, even within one
+        // order: a layer gives everything in it the layer's order. The sort
+        // is stable, so shaders keep the order they were painted in.
+        self.shaders.sort_by_key(|shader| shader.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -418,6 +733,287 @@ impl Scene {
                 }
             }
         }
+
+        self.generation = next_generation();
+        // Each group drawn whole into its texture, moved to its texture's
+        // origin where it is the group's size.
+        for (group, frame) in self.layer_groups.iter_mut().zip(&self.layer_group_frames) {
+            if let Some(frame) = frame {
+                group.offset(
+                    ScaledPixels(-frame.origin.x.0),
+                    ScaledPixels(-frame.origin.y.0),
+                );
+            }
+            group.finish();
+            group.shader_layers = None;
+        }
+        self.dynamic_colors = self.collect_dynamic_colors();
+        for group in &self.layer_groups {
+            self.dynamic_colors.extend(&group.dynamic_colors);
+        }
+        self.shader_layers = self.plan_shader_layers().map(Box::new);
+    }
+
+    /// Where this scene's primitives can draw: the union of each one's
+    /// bounds, a shadow's with its blur's reach and a transformed sprite's
+    /// as transformed, within its content mask.
+    /// `None` for a scene that draws nothing. A renderer composing the scene
+    /// as a layer need touch no pixel outside it.
+    pub fn painted_bounds(&self) -> Option<Bounds<ScaledPixels>> {
+        let mut painted: Option<Bounds<ScaledPixels>> = None;
+        let mut add =
+            |bounds: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>, reach: f32| {
+                let drawn = bounds.dilate(ScaledPixels(reach)).intersect(&mask.bounds);
+                if drawn.is_empty() {
+                    return;
+                }
+                painted = Some(painted.map_or(drawn, |p| p.union(&drawn)));
+            };
+        // A pixel either way for antialiased edges.
+        for s in &self.shadows {
+            add(s.bounds, &s.content_mask, s.blur_radius.0 * 3.0 + 1.0);
+        }
+        macro_rules! each {
+            ($($list:ident),*) => {$(
+                for p in &self.$list {
+                    add(p.bounds, &p.content_mask, 1.0);
+                }
+            )*};
+        }
+        // Drawn where its transformation takes its corners, and clipped
+        // there, as the sprite program does.
+        for sprite in &self.monochrome_sprites {
+            add(
+                sprite.transformation.transform_bounds(sprite.bounds),
+                &sprite.content_mask,
+                1.0,
+            );
+        }
+        for path in &self.paths {
+            add(path.bounds, &path.paint.content_mask, 1.0);
+        }
+        each!(
+            quads,
+            underlines,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            shaders
+        );
+        for b in &self.backdrop_blurs {
+            add(b.bounds, &b.content_mask, 1.0);
+        }
+        painted
+    }
+
+    /// Whether this scene holds no primitives.
+    pub fn is_blank(&self) -> bool {
+        self.shadows.is_empty()
+            && self.quads.is_empty()
+            && self.paths.is_empty()
+            && self.underlines.is_empty()
+            && self.monochrome_sprites.is_empty()
+            && self.subpixel_sprites.is_empty()
+            && self.polychrome_sprites.is_empty()
+            && self.surfaces.is_empty()
+            && self.shaders.is_empty()
+            && self.backdrop_blurs.is_empty()
+            && self.native_views.is_empty()
+    }
+
+    // Splits the scene where its shaders are drawn.
+    //
+    // Shaders in draw order are grouped, a new group starting at a shader
+    // that overlaps one already in the group, so shaders side by side are
+    // drawn as one group. Every other primitive must be drawn after
+    // each shader it overlaps with a lower order (at equal orders the shader
+    // is drawn last), after every primitive drawn before it that it
+    // overlaps, and before each shader it overlaps with an equal or higher
+    // order. It goes in the lowest layer meeting the first two; if that is
+    // past a group it must precede, the scene cannot be split and is drawn
+    // whole. Layers then hold what is drawn between groups, each in its own
+    // draw order, so a composed present draws everything in the order a
+    // whole one would wherever two things overlap.
+    fn plan_shader_layers(&self) -> Option<ShaderLayers> {
+        // A native view is composited by the platform where it is ordered,
+        // which a split scene would lose.
+        if self.shaders.is_empty() || !self.native_views.is_empty() {
+            return None;
+        }
+        let visible = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+            bounds.intersect(&mask.bounds)
+        };
+        // What is drawn at each present, in draw order: the shaders, and the
+        // backdrop blurs, which read what is composed under them. A blur is
+        // drawn before what shares its order and a shader after it, as the
+        // batches draw them. Each holds whether it is a shader, and its
+        // shader index or blur index.
+        let mut presented: Vec<(DrawOrder, bool, usize, Bounds<ScaledPixels>)> = self
+            .shaders
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.order, true, i, visible(&s.bounds, &s.content_mask)))
+            .chain(
+                self.backdrop_blurs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, blur)| (blur.order, false, i, blur.backdrop())),
+            )
+            .collect();
+        // Stable, so the shaders keep their place in `Scene::shaders`.
+        presented.sort_by_key(|(order, is_shader, _, _)| (*order, *is_shader));
+        let mut groups = Vec::new();
+        let mut blurs = Vec::new();
+        let mut group_of = Vec::with_capacity(presented.len());
+        // The open group of shaders: its first shader and what it covers.
+        let mut open: Option<usize> = None;
+        let mut members: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut next_shader = 0;
+        for (_, is_shader, i, bounds) in &presented {
+            if *is_shader {
+                if open.is_some() && members.iter().any(|b| b.intersects(bounds)) {
+                    groups.push(open.take().unwrap_or(*i)..*i);
+                    blurs.push(None);
+                    members.clear();
+                }
+                open.get_or_insert(*i);
+                members.push(*bounds);
+                group_of.push(groups.len());
+                next_shader = i + 1;
+            } else {
+                if let Some(start) = open.take() {
+                    groups.push(start..next_shader);
+                    blurs.push(None);
+                    members.clear();
+                }
+                group_of.push(groups.len());
+                groups.push(next_shader..next_shader);
+                blurs.push(Some(*i));
+            }
+        }
+        if let Some(start) = open {
+            groups.push(start..next_shader);
+            blurs.push(None);
+        }
+
+        // Each other primitive in the order the renderer draws them: by
+        // order, then kind, then place in its list.
+        let mut drawn: Vec<(DrawOrder, PrimitiveKind, usize, Bounds<ScaledPixels>)> = Vec::new();
+        macro_rules! collect {
+            ($($list:ident => $kind:ident),*) => {$(
+                for (i, p) in self.$list.iter().enumerate() {
+                    drawn.push((p.order, PrimitiveKind::$kind, i, visible(&p.bounds, &p.content_mask)));
+                }
+            )*};
+        }
+        for (i, path) in self.paths.iter().enumerate() {
+            drawn.push((
+                path.order,
+                PrimitiveKind::Path,
+                i,
+                visible(&path.bounds, &path.paint.content_mask),
+            ));
+        }
+        collect!(
+            shadows => Shadow,
+            quads => Quad,
+            underlines => Underline,
+            monochrome_sprites => MonochromeSprite,
+            subpixel_sprites => SubpixelSprite,
+            polychrome_sprites => PolychromeSprite,
+            surfaces => Surface
+        );
+        drawn.sort_unstable_by_key(|(order, kind, i, _)| (*order, *kind, *i));
+
+        // From the shaders and blurs alone: the layer after the last group
+        // holding one drawn before it that it overlaps, and the first group
+        // holding one it overlaps that is drawn after it.
+        let by_shaders = |order: DrawOrder, bounds: &Bounds<ScaledPixels>| {
+            let (mut after, mut before) = (0, usize::MAX);
+            for (k, (o, is_shader, _, s)) in presented.iter().enumerate() {
+                if s.intersects(bounds) {
+                    let drawn_before = if *is_shader { *o < order } else { *o <= order };
+                    if drawn_before {
+                        after = after.max(group_of[k] + 1);
+                    } else {
+                        before = before.min(group_of[k]);
+                    }
+                }
+            }
+            (after, before)
+        };
+        let placed: Vec<(usize, usize)> =
+            drawn.iter().map(|(o, _, _, b)| by_shaders(*o, b)).collect();
+        // A primitive also follows every earlier one it overlaps, so a menu's
+        // text stays over the menu's ground wherever each is placed. Only
+        // what sits above the lowest layer anything was placed in can raise
+        // another, which is the little drawn over a shader: those are kept.
+        let floor = placed.iter().map(|(after, _)| *after).min().unwrap_or(0);
+        let mut raised: Vec<(Bounds<ScaledPixels>, usize)> = Vec::new();
+        let mut layers_by_kind: Vec<Vec<usize>> = vec![Vec::new(); PrimitiveKind::COUNT];
+        macro_rules! size_layers {
+            ($($list:ident => $kind:ident),*) => {$(
+                layers_by_kind[PrimitiveKind::$kind as usize] = vec![0; self.$list.len()];
+            )*};
+        }
+        size_layers!(
+            shadows => Shadow,
+            quads => Quad,
+            paths => Path,
+            underlines => Underline,
+            monochrome_sprites => MonochromeSprite,
+            subpixel_sprites => SubpixelSprite,
+            polychrome_sprites => PolychromeSprite,
+            surfaces => Surface
+        );
+        for ((_, kind, i, bounds), (after, before)) in drawn.iter().zip(&placed) {
+            let mut layer = *after;
+            for (b, l) in &raised {
+                if *l > layer && b.intersects(bounds) {
+                    layer = *l;
+                }
+            }
+            if layer > *before {
+                return None;
+            }
+            if layer > floor {
+                raised.push((*bounds, layer));
+            }
+            layers_by_kind[*kind as usize][*i] = layer;
+        }
+
+        let mut layers: Vec<Scene> = (0..=groups.len()).map(|_| Scene::default()).collect();
+        macro_rules! split {
+            ($($list:ident => $kind:ident),*) => {$(
+                for (p, layer) in self.$list.iter().zip(&layers_by_kind[PrimitiveKind::$kind as usize]) {
+                    layers[*layer].$list.push(p.clone());
+                }
+            )*};
+        }
+        split!(
+            shadows => Shadow,
+            quads => Quad,
+            underlines => Underline,
+            monochrome_sprites => MonochromeSprite,
+            subpixel_sprites => SubpixelSprite,
+            polychrome_sprites => PolychromeSprite,
+            surfaces => Surface
+        );
+        for (path, layer) in self
+            .paths
+            .iter()
+            .zip(&layers_by_kind[PrimitiveKind::Path as usize])
+        {
+            layers[*layer].paths.push(path.clone());
+        }
+        for layer in &mut layers {
+            layer.dynamic_colors = layer.collect_dynamic_colors();
+        }
+        Some(ShaderLayers {
+            layers,
+            groups,
+            blurs,
+        })
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -473,10 +1069,20 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            shaders_start: 0,
+            shaders_iter: self.shaders.iter().peekable(),
+            backdrop_blurs_start: 0,
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
     }
+}
+
+/// A number no scene drawn before has had.
+fn next_generation() -> u64 {
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
@@ -539,6 +1145,8 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     allow(dead_code)
 )]
 enum PrimitiveKind {
+    /// First, so a blur reads none of what shares its order.
+    BackdropBlur,
     Shadow,
     #[default]
     Quad,
@@ -548,10 +1156,13 @@ enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Shader,
     NativeView,
 }
 
 impl PrimitiveKind {
+    const COUNT: usize = PrimitiveKind::NativeView as usize + 1;
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -563,12 +1174,15 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
+            // Shaders sharing an order are sorted by program and image.
+            Self::Shader => Self::Surface,
             kind @ (Self::Shadow
             | Self::Quad
             | Self::Path
             | Self::Underline
             | Self::Surface
-            | Self::NativeView) => kind,
+            | Self::NativeView
+            | Self::BackdropBlur) => kind,
         }
     }
 }
@@ -579,6 +1193,24 @@ pub(crate) enum PaintOperation {
     /// Carries the layer's bounds once it's known to have no nested layers.
     StartLayer(Option<LayerBounds>),
     EndLayer,
+    /// A layer group's start.
+    StartGroup,
+    /// A layer group's end, with the shader that composes it.
+    EndGroup(crate::PaintShader),
+}
+
+impl PaintOperation {
+    /// The primitive this operation inserted, if any: a group's end inserts
+    /// the shader composing it.
+    fn primitive(&self) -> Option<Cow<'_, Primitive>> {
+        match self {
+            PaintOperation::Primitive(primitive) => Some(Cow::Borrowed(primitive)),
+            PaintOperation::EndGroup(shader) => Some(Cow::Owned(Primitive::Shader(shader.clone()))),
+            PaintOperation::StartLayer(_)
+            | PaintOperation::EndLayer
+            | PaintOperation::StartGroup => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -599,6 +1231,8 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    Shader(crate::PaintShader),
+    BackdropBlur(BackdropBlur),
     NativeView(PaintNativeView),
 }
 
@@ -615,6 +1249,18 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Shader(_) => PrimitiveKind::Shader,
+            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
+        }
+    }
+
+    /// Where the primitive is ordered against what it overlaps: a backdrop
+    /// blur reads past its bounds, so it is drawn after whatever was painted
+    /// before it under any of what it reads.
+    fn ordered_bounds(&self) -> Bounds<ScaledPixels> {
+        match self {
+            Primitive::BackdropBlur(blur) => blur.backdrop(),
+            _ => self.clipped_bounds(),
         }
     }
 
@@ -628,6 +1274,8 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::Shader(shader) => &shader.bounds,
+            Primitive::BackdropBlur(blur) => &blur.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -642,6 +1290,8 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
+            | Primitive::Shader(_)
+            | Primitive::BackdropBlur(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
@@ -662,6 +1312,8 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::Shader(shader) => &shader.content_mask,
+            Primitive::BackdropBlur(blur) => &blur.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -691,6 +1343,10 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    shaders_start: usize,
+    shaders_iter: Peekable<slice::Iter<'a, crate::PaintShader>>,
+    backdrop_blurs_start: usize,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -730,6 +1386,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Surface,
             ),
             (
+                self.shaders_iter.peek().map(|s| s.order),
+                PrimitiveKind::Shader,
+            ),
+            (
+                self.backdrop_blurs_iter.peek().map(|b| b.order),
+                PrimitiveKind::BackdropBlur,
+            ),
+            (
                 self.native_views_iter
                     .peek()
                     .map(|native_view| native_view.order),
@@ -747,6 +1411,20 @@ impl<'a> Iterator for BatchIterator<'a> {
         };
 
         match batch_kind {
+            PrimitiveKind::BackdropBlur => {
+                let start = self.backdrop_blurs_start;
+                let mut end = start + 1;
+                self.backdrop_blurs_iter.next();
+                while self
+                    .backdrop_blurs_iter
+                    .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.backdrop_blurs_start = end;
+                Some(PrimitiveBatch::BackdropBlurs(start..end))
+            }
             PrimitiveKind::Shadow => {
                 let shadows_start = self.shadows_start;
                 let mut shadows_end = shadows_start + 1;
@@ -880,6 +1558,39 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            // One batch per run of one program and image.
+            PrimitiveKind::Shader => {
+                let first = self.shaders_iter.peek().unwrap();
+                let (program, texture, group) = (
+                    first.program,
+                    first.image.as_ref().map(|t| t.texture_id),
+                    first.group,
+                );
+                let shaders_start = self.shaders_start;
+                let mut shaders_end = shaders_start + 1;
+                self.shaders_iter.next();
+                // A layer group's shader is drawn alone, with its texture.
+                while self
+                    .shaders_iter
+                    .next_if(|shader| {
+                        (shader.order, batch_kind) < max_order_and_kind
+                            && std::ptr::eq(shader.program, program)
+                            && shader.image.as_ref().map(|t| t.texture_id) == texture
+                            && group.is_none()
+                            && shader.group.is_none()
+                    })
+                    .is_some()
+                {
+                    shaders_end += 1;
+                }
+                self.shaders_start = shaders_end;
+                Some(PrimitiveBatch::Shaders {
+                    program,
+                    texture,
+                    group,
+                    range: shaders_start..shaders_end,
+                })
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -928,6 +1639,15 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    Shaders {
+        program: &'static crate::ShaderProgram,
+        texture: Option<AtlasTextureId>,
+        /// The layer group the shader composes, as its image.
+        group: Option<usize>,
+        range: Range<usize>,
+    },
+    /// Backdrop blurs, each drawn in turn over what was drawn before it.
+    BackdropBlurs(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -961,8 +1681,55 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::Shaders { program, range, .. } => {
+                format!("shaders ({}) of {}", range.len(), program.name)
+            }
+            Self::BackdropBlurs(range) => format!("backdrop blurs ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
+    }
+}
+
+/// A region drawn as a blur of what was drawn under it before it, clipped
+/// to its bounds, its rounded corners and its content mask: a frosted
+/// backdrop for a bar or panel, drawn under the element's own background.
+///
+/// The blur reads past its bounds by three times its radius, so content
+/// next to the region blurs into it. Inside a layer group it reads only what
+/// the group painted. Renderers without backdrop blurs draw nothing for it.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct BackdropBlur {
+    /// Where the blur is drawn among the scene's primitives.
+    pub order: DrawOrder,
+    /// The region drawn.
+    pub bounds: Bounds<ScaledPixels>,
+    /// What the region is clipped to.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The region's corner radii.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The blur's standard deviation, as CSS's `blur()` takes it.
+    pub radius: ScaledPixels,
+    /// How much of the blur is drawn over the backdrop, from 0 to 1.
+    pub opacity: f32,
+}
+
+impl BackdropBlur {
+    /// How far past its bounds the blur reads.
+    pub fn reach(&self) -> ScaledPixels {
+        ScaledPixels((self.radius.0.max(0.) * 3.0).ceil())
+    }
+
+    /// The region the blur reads: its visible part and its reach around it.
+    pub fn backdrop(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+            .intersect(&self.content_mask.bounds)
+            .dilate(self.reach())
+    }
+}
+
+impl From<BackdropBlur> for Primitive {
+    fn from(blur: BackdropBlur) -> Self {
+        Primitive::BackdropBlur(blur)
     }
 }
 
@@ -1297,9 +2064,87 @@ mod tests {
         }
     }
 
+    static UNDER: crate::ShaderProgram = crate::ShaderProgram {
+        name: "under",
+        msl: "",
+        wgsl: "",
+        prepare: None,
+    };
+
+    static OVER: crate::ShaderProgram = crate::ShaderProgram {
+        name: "over",
+        msl: "",
+        wgsl: "",
+        prepare: None,
+    };
+
+    fn shader(program: &'static crate::ShaderProgram, x: f32) -> crate::PaintShader {
+        crate::PaintShader {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            program,
+            uniforms: std::sync::Arc::new(crate::ShaderUniforms::default()),
+            image: None,
+            group: None,
+            group_inset: Default::default(),
+        }
+    }
+
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    /// Shaders overlapping are drawn in the order they were painted, whatever
+    /// their programs: one sharing another's order would be sorted by program.
+    #[test]
+    fn overlapping_shaders_are_drawn_in_paint_order() {
+        for (first, second) in [(&UNDER, &OVER), (&OVER, &UNDER)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(shader(first, 0.));
+            scene.insert_primitive(shader(second, 5.));
+            assert_eq!(
+                batch_labels(&mut scene),
+                [
+                    format!("shaders (1) of {}", first.name),
+                    format!("shaders (1) of {}", second.name),
+                ]
+            );
+        }
+    }
+
+    /// Shaders in one layer share its order, and are still drawn in the
+    /// order they were painted, whatever their programs.
+    #[test]
+    fn shaders_in_a_layer_are_drawn_in_paint_order() {
+        for (first, second) in [(&UNDER, &OVER), (&OVER, &UNDER)] {
+            let mut scene = Scene::default();
+            scene.push_layer();
+            scene.insert_primitive(shader(first, 0.));
+            scene.insert_primitive(shader(second, 5.));
+            scene.insert_primitive(shader(first, 20.));
+            scene.pop_layer();
+            assert_eq!(
+                batch_labels(&mut scene),
+                [
+                    format!("shaders (1) of {}", first.name),
+                    format!("shaders (1) of {}", second.name),
+                    format!("shaders (1) of {}", first.name),
+                ]
+            );
+        }
+    }
+
+    /// A shader still shares the order of the quad it overlaps: shaders are
+    /// drawn after quads within an order.
+    #[test]
+    fn a_shader_over_a_quad_shares_its_order() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(shader(&OVER, 5.));
+        scene.finish();
+        assert_eq!(scene.quads[0].order, scene.shaders[0].order);
     }
 
     /// Whether each layer, in paint order, recorded its bounds for replay.
@@ -1309,7 +2154,10 @@ mod tests {
             .iter()
             .filter_map(|operation| match operation {
                 PaintOperation::StartLayer(bounds) => Some(bounds.is_some()),
-                PaintOperation::Primitive(_) | PaintOperation::EndLayer => None,
+                PaintOperation::Primitive(_)
+                | PaintOperation::EndLayer
+                | PaintOperation::StartGroup
+                | PaintOperation::EndGroup(_) => None,
             })
             .collect()
     }
@@ -1514,5 +2362,346 @@ mod tests {
         assert_eq!(nested.quads.len(), first.quads.len());
         assert_eq!(nested.underlines.len(), first.underlines.len());
         assert_eq!(nested.native_views.len(), first.native_views.len());
+    }
+}
+
+#[cfg(test)]
+mod layer_group_tests {
+    use crate::{
+        Bounds, ContentMask, Quad, ScaledPixels, Scene, ShaderProgram, ShaderUniforms, Size, point,
+        px,
+    };
+
+    static PROGRAM: ShaderProgram = ShaderProgram {
+        name: "test",
+        msl: "",
+        wgsl: "",
+        prepare: None,
+    };
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: Size {
+                width: ScaledPixels(w),
+                height: ScaledPixels(h),
+            },
+        }
+    }
+
+    fn quad(at: Bounds<ScaledPixels>) -> Quad {
+        Quad {
+            bounds: at,
+            content_mask: ContentMask { bounds: at },
+            ..Default::default()
+        }
+    }
+
+    fn shader(at: Bounds<ScaledPixels>) -> crate::PaintShader {
+        crate::PaintShader {
+            order: 0,
+            bounds: at,
+            content_mask: ContentMask { bounds: at },
+            program: &PROGRAM,
+            uniforms: std::sync::Arc::new(ShaderUniforms::default()),
+            image: None,
+            group: None,
+            group_inset: Default::default(),
+        }
+    }
+
+    /// What is painted in a group, shaders included, is the group's: drawn
+    /// into its texture, so it moves and is clipped with the group. The
+    /// window's scene has only the shader composing it.
+    #[test]
+    fn a_group_holds_what_is_painted_in_it_shaders_too() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        scene.insert_primitive(shader(bounds(120.0, 70.0, 10.0, 10.0)));
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        assert!(scene.quads.is_empty());
+        assert_eq!(scene.shaders.len(), 1);
+        assert_eq!(scene.shaders[0].group, Some(0));
+        let group = &scene.layer_groups[0];
+        assert_eq!((group.quads.len(), group.shaders.len()), (1, 1));
+    }
+
+    fn stale(scene: &Scene, was_moving: &mut bool, redrawn: &[bool]) -> bool {
+        scene.layer_group_stale(
+            0,
+            gpui_scheduler::Instant::now(),
+            &Default::default(),
+            was_moving,
+            redrawn,
+        )
+    }
+
+    /// A group is drawn again while a shader in it is live, once more after,
+    /// and not at all while its shaders rest: a group that never goes away
+    /// costs nothing between frames.
+    #[test]
+    fn a_group_is_drawn_again_while_its_shaders_move_and_once_after() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        let inner = shader(bounds(120.0, 70.0, 10.0, 10.0));
+        let uniforms = inner.uniforms.clone();
+        scene.insert_primitive(inner);
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        let mut was_moving = false;
+        assert!(!stale(&scene, &mut was_moving, &[false]));
+        uniforms.present_continuously();
+        assert!(stale(&scene, &mut was_moving, &[false]));
+        uniforms.present_until(None);
+        assert!(stale(&scene, &mut was_moving, &[false]), "the landing");
+        assert!(!stale(&scene, &mut was_moving, &[false]));
+    }
+
+    /// A group composing one drawn again this present is drawn again too.
+    #[test]
+    fn a_group_follows_a_group_nested_in_it() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(10.0, 10.0, 5.0, 5.0)));
+        scene.pop_group(shader(bounds(0.0, 0.0, 50.0, 50.0)));
+        scene.pop_group(shader(bounds(0.0, 0.0, 100.0, 100.0)));
+        scene.finish();
+        let mut was_moving = false;
+        assert!(!stale(&scene, &mut was_moving, &[false, false]));
+        assert!(stale(&scene, &mut was_moving, &[false, true]));
+    }
+
+    /// A group with no paths draws into a texture its own size: its content
+    /// moved to the texture's origin, the composing shader's tile the whole
+    /// texture.
+    #[test]
+    fn a_group_without_paths_is_drawn_at_its_own_size() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        assert_eq!(
+            scene.layer_group_frames[0],
+            Some(bounds(100.0, 50.0, 200.0, 100.0))
+        );
+        let moved = &scene.layer_groups[0].quads[0];
+        assert_eq!(moved.bounds, bounds(10.0, 10.0, 20.0, 20.0));
+        assert_eq!(moved.content_mask.bounds, bounds(10.0, 10.0, 20.0, 20.0));
+        let tile =
+            crate::ShaderInstance::of(&scene.shaders[0], gpui_scheduler::Instant::now()).tile;
+        assert_eq!(tile, [0.0, 0.0, 200.0, 100.0]);
+    }
+
+    /// Its texture is only the part of it inside its mask, the tile reaching
+    /// back to the bounds' origin; one too large for a device takes the
+    /// window's size.
+    #[test]
+    fn a_group_is_drawn_at_its_visible_size() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        let mut compose = shader(bounds(100.0, -950.0, 200.0, 20_000.0));
+        compose.content_mask = ContentMask {
+            bounds: bounds(0.0, 0.0, 800.0, 600.0),
+        };
+        scene.pop_group(compose);
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        let mut huge = shader(bounds(0.0, 0.0, 20_000.0, 100.0));
+        huge.content_mask = ContentMask {
+            bounds: bounds(0.0, 0.0, 10_000.0, 100.0),
+        };
+        scene.pop_group(huge);
+        scene.finish();
+        assert_eq!(
+            scene.layer_group_frames[0],
+            Some(bounds(100.0, 0.0, 200.0, 600.0))
+        );
+        assert_eq!(
+            scene.layer_groups[0].quads[0].bounds,
+            bounds(10.0, 60.0, 20.0, 20.0)
+        );
+        let tile =
+            crate::ShaderInstance::of(&scene.shaders[0], gpui_scheduler::Instant::now()).tile;
+        assert_eq!(tile, [0.0, -950.0, 200.0, 20_000.0]);
+        assert_eq!(scene.layer_group_frames[1], None);
+        let tile =
+            crate::ShaderInstance::of(&scene.shaders[1], gpui_scheduler::Instant::now()).tile;
+        assert_eq!(tile, [0.0, 0.0, 20_000.0, 100.0]);
+    }
+
+    /// A group at the window's size inside one at its own keeps its tile in
+    /// window coordinates as the outer group's content moves.
+    #[test]
+    fn a_nested_group_with_a_path_keeps_its_tile() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.push_group();
+        let mut builder = crate::PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                point(px(110.0), px(60.0)),
+                point(px(150.0), px(60.0)),
+                point(px(150.0), px(90.0)),
+            ],
+            true,
+        );
+        scene.insert_primitive(crate::PaintedPath::new(
+            builder.build().unwrap(),
+            1.0,
+            ContentMask {
+                bounds: crate::Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    crate::size(px(1000.0), px(1000.0)),
+                ),
+            },
+            crate::Hsla::default().into(),
+        ));
+        scene.pop_group(shader(bounds(105.0, 55.0, 60.0, 40.0)));
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        assert_eq!(scene.layer_group_frames[1], None);
+        let inner = &scene.layer_groups[0].shaders[0];
+        assert_eq!(
+            inner.bounds.origin,
+            point(ScaledPixels(5.0), ScaledPixels(5.0))
+        );
+        let tile = crate::ShaderInstance::of(inner, gpui_scheduler::Instant::now()).tile;
+        assert_eq!(tile, [105.0, 55.0, 60.0, 40.0]);
+    }
+
+    /// One holding a path stays the window's size, its content where it was
+    /// painted: a path's tiles are binned in window coordinates.
+    #[test]
+    fn a_group_with_a_path_is_drawn_at_the_windows_size() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        let mut builder = crate::PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                point(px(110.0), px(60.0)),
+                point(px(150.0), px(60.0)),
+                point(px(150.0), px(90.0)),
+            ],
+            true,
+        );
+        scene.insert_primitive(crate::PaintedPath::new(
+            builder.build().unwrap(),
+            1.0,
+            ContentMask {
+                bounds: crate::Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    crate::size(px(1000.0), px(1000.0)),
+                ),
+            },
+            crate::Hsla::default().into(),
+        ));
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        assert_eq!(scene.layer_group_frames[0], None);
+        let tile =
+            crate::ShaderInstance::of(&scene.shaders[0], gpui_scheduler::Instant::now()).tile;
+        assert_eq!(tile, [100.0, 50.0, 200.0, 100.0]);
+    }
+
+    /// A group inside another is composed in the outer group's scene, so the
+    /// outer group carries it as it moves.
+    #[test]
+    fn a_nested_group_is_composed_inside_the_outer_one() {
+        let mut scene = Scene::default();
+        scene.push_group();
+        scene.push_group();
+        scene.insert_primitive(quad(bounds(10.0, 10.0, 5.0, 5.0)));
+        scene.pop_group(shader(bounds(0.0, 0.0, 50.0, 50.0)));
+        scene.pop_group(shader(bounds(0.0, 0.0, 100.0, 100.0)));
+        scene.finish();
+        assert_eq!(scene.layer_groups.len(), 2);
+        assert_eq!(scene.shaders.len(), 1);
+        assert_eq!(scene.shaders[0].group, Some(0));
+        assert_eq!(scene.layer_groups[0].shaders[0].group, Some(1));
+        assert_eq!(scene.layer_groups[1].quads.len(), 1);
+    }
+
+    /// A cached view's replay builds the same groups.
+    #[test]
+    fn a_replay_rebuilds_the_groups() {
+        let mut first = Scene::default();
+        first.push_group();
+        first.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        first.insert_primitive(shader(bounds(120.0, 70.0, 10.0, 10.0)));
+        first.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        let ops = first.len();
+        let mut again = Scene::default();
+        again.replay(0..ops, &first);
+        again.finish();
+        assert_eq!(again.layer_groups.len(), 1);
+        assert_eq!(again.layer_groups[0].quads.len(), 1);
+        assert_eq!(again.layer_groups[0].shaders.len(), 1);
+        assert_eq!(again.shaders.len(), 1);
+        assert_eq!(
+            again.layer_group_frames[0],
+            Some(bounds(100.0, 50.0, 200.0, 100.0))
+        );
+    }
+}
+
+#[cfg(test)]
+mod painted_bounds_tests {
+    use crate::{
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, MonochromeSprite, Point,
+        Radians, ScaledPixels, Scene, Size, TileId, TransformationMatrix,
+    };
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
+            size: Size {
+                width: ScaledPixels(w),
+                height: ScaledPixels(h),
+            },
+        }
+    }
+
+    // A sprite turned a quarter about a point draws where its corners turn
+    // to, and its layer's painted bounds hold that, within its mask.
+    #[test]
+    fn a_transformed_sprite_is_painted_where_it_is_turned() {
+        let turn = TransformationMatrix::unit()
+            .translate(Point::new(ScaledPixels(50.), ScaledPixels(50.)))
+            .rotate(Radians(std::f32::consts::FRAC_PI_2))
+            .translate(Point::new(ScaledPixels(-50.), ScaledPixels(-50.)));
+        let drawn = turn.transform_bounds(bounds(40., 0., 20., 10.));
+        assert!((drawn.origin.x.0 - 90.).abs() < 1e-3, "{drawn:?}");
+        assert!((drawn.origin.y.0 - 40.).abs() < 1e-3, "{drawn:?}");
+        assert!((drawn.size.width.0 - 10.).abs() < 1e-3, "{drawn:?}");
+        assert!((drawn.size.height.0 - 20.).abs() < 1e-3, "{drawn:?}");
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(MonochromeSprite {
+            bounds: bounds(40., 0., 20., 10.),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., 200., 200.),
+            },
+            transformation: turn,
+            order: 0,
+            animation: crate::SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            color: crate::black(),
+        });
+        let painted = scene.painted_bounds().expect("the sprite");
+        assert!(painted.origin.x.0 <= 89. && painted.origin.x.0 + painted.size.width.0 >= 100.);
+        assert!(painted.origin.y.0 <= 40. && painted.origin.y.0 + painted.size.height.0 >= 60.);
     }
 }

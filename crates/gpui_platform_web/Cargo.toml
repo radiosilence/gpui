@@ -1,5 +1,5 @@
 [package]
-name = "gpui_platform_web"
+name = "gpui-koan-web"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true
@@ -17,6 +17,7 @@ default = ["multithreaded"]
 multithreaded = ["dep:wasm_thread", "gpui_scheduler/wasm-threads"]
 
 [lib]
+name = "gpui_platform_web"
 path = "src/gpui_platform_web.rs"
 doctest = false
 

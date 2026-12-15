@@ -602,6 +602,9 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
+    /// Plays `feedback` on the device's haptic engine, where it has one.
+    fn perform_haptic(&self, _feedback: HapticFeedback) {}
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
@@ -1097,6 +1100,53 @@ pub struct RequestFrameOptions {
     pub signal_at: Option<Instant>,
     /// Distinguishes native callbacks from local scheduling requests.
     pub signal_source: FrameRequestSource,
+    /// When a frame made for this request is expected to reach the screen,
+    /// where the platform says: shaders reckon their time at it.
+    ///
+    /// `None` where the platform does not say; the window then takes the
+    /// moment it presents.
+    pub present_at: Option<Instant>,
+}
+
+/// How often a window wants frames after the one just made, as GPUI tells
+/// its platform at the end of each frame ([`PlatformWindow::set_frame_cadence`]).
+/// A platform may slow its frame source to a paced cadence, letting the
+/// display refresh less often.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum FrameCadence {
+    /// At every refresh: the window is dirty, has frame callbacks or
+    /// animations waiting, input is under way, or something moves unpaced.
+    EveryRefresh,
+    /// Only shaders paced with
+    /// [`ShaderUniforms::set_present_interval`](crate::ShaderUniforms::set_present_interval)
+    /// move, or the window's frame limits hold its presents apart: a frame
+    /// this often is enough.
+    Paced(Duration),
+    /// No frames until the window is woken.
+    Idle,
+}
+
+impl FrameCadence {
+    /// A frame every `interval`; every refresh for none.
+    pub fn every(interval: Duration) -> Self {
+        if interval.is_zero() {
+            Self::EveryRefresh
+        } else {
+            Self::Paced(interval)
+        }
+    }
+
+    /// The faster of two cadences, for a frame source serving two windows.
+    pub fn faster(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::EveryRefresh, _) | (_, Self::EveryRefresh) => Self::EveryRefresh,
+            (Self::Paced(first), Self::Paced(second)) => Self::Paced(first.min(second)),
+            (Self::Paced(interval), Self::Idle) | (Self::Idle, Self::Paced(interval)) => {
+                Self::Paced(interval)
+            }
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
 }
 
 /// Preserves the first platform frame request time across coalesced notifications.
@@ -1431,6 +1481,40 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
+    /// Called at the end of each frame with how often the window wants
+    /// frames next. A platform may slow its frame source to a paced
+    /// cadence, but must deliver a frame promptly once its frame waker or
+    /// [`Self::schedule_frame`] is called from outside a frame: that is
+    /// new demand, which the cadence did not foresee.
+    fn set_frame_cadence(&self, _cadence: FrameCadence) {}
+    /// Wakes the frame source for a present with no frame drawn, as
+    /// [`Window::request_present`](crate::Window::request_present) asks once
+    /// a shader's uniforms are written: a source keeping a paced cadence
+    /// may serve it at its next paced frame rather than going back to every
+    /// refresh. Returns whether it took the request; otherwise GPUI wakes
+    /// the frame source as for any frame.
+    fn wake_for_present(&self) -> bool {
+        false
+    }
+    /// Whether the platform presents the last frame's moving shaders itself,
+    /// off the window's thread, waking the window only for a frame it asks
+    /// for or for what the last frame cannot show. A shader that moves then
+    /// asks the window for no frames of its own.
+    fn presents_shaders(&self) -> bool {
+        false
+    }
+    /// Whether the platform draws the focused text input's caret, selection
+    /// and selection handles itself, from the input handler's geometry, as
+    /// iOS's text interaction does: the element then draws only its text.
+    fn draws_text_selection(&self) -> bool {
+        false
+    }
+    /// Asks the platform to draw the focused text input's caret, selection
+    /// and selection handles itself and to give it its own editing
+    /// gestures and menu, where it has them (iOS's text interaction). Off
+    /// by default: an element that draws its own caret then checks
+    /// [`Window::platform_draws_text_selection`](crate::Window::platform_draws_text_selection).
+    fn set_native_text_interaction(&self, _on: bool) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
@@ -1568,6 +1652,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<crate::BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Renders the given scene as a window presents it, `presents` times,
+    /// and returns the last as a BGRA image: with shaders, the layers they
+    /// are drawn between first and the shaders composed over them. Where
+    /// the renderer does not compose, as `render_to_image`.
+    #[cfg(any(test, feature = "test-support"))]
+    fn compose_to_image(&self, scene: &Scene, _presents: usize) -> Result<crate::BgraImage> {
+        self.render_to_image(scene)
+    }
 }
 
 /// A renderer for headless windows that can produce real rendered output.
@@ -1579,6 +1672,19 @@ pub trait PlatformHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<crate::BgraImage>;
+
+    /// Render a scene as a window presents it, `presents` times, and return
+    /// the last as a BGRA image: with shaders, the layers they are drawn
+    /// between are drawn once and each present composes them with the
+    /// shaders. Renderers that do not compose render the scene whole.
+    fn compose_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        _presents: usize,
+    ) -> Result<crate::BgraImage> {
+        self.render_scene_to_image(scene, size)
+    }
 
     /// Render a scene to an offscreen target without reading the result back.
     ///
@@ -2864,6 +2970,13 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// The kind of text expected, which software keyboards lay out for.
+    pub input_mode: TextInputMode,
+    /// Whether the text is a secret: software keyboards learn nothing from it
+    /// and platforms keep it out of their text services.
+    pub secure: bool,
+    /// What the text is, for platforms to offer saved values for it.
+    pub content_type: TextContentType,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -2908,6 +3021,58 @@ pub enum TextInputAction {
     Search,
     /// Sending a message.
     Send,
+}
+
+/// The kind of text a focused region expects, for software keyboards to lay
+/// out for.
+///
+/// The variants are the HTML `inputmode` attribute's value set
+/// (<https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute>),
+/// which maps onto iOS's `UIKeyboardType` and Android's input types, plus
+/// [`TextInputMode::SignedDecimal`]; [`TextInputMode::Unspecified`] means
+/// "emit no hint".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputMode {
+    /// Let the platform choose its default keyboard.
+    #[default]
+    Unspecified,
+    /// Text in the user's locale.
+    Text,
+    /// A number with a fractional part.
+    Decimal,
+    /// Digits alone.
+    Numeric,
+    /// A telephone number.
+    Tel,
+    /// A search query.
+    Search,
+    /// An email address.
+    Email,
+    /// A URL.
+    Url,
+    /// A number that may be negative or fractional. iOS's decimal pad has
+    /// no minus sign, so iOS shows numbers and punctuation; HTML has no
+    /// such mode, so the web asks for `decimal`.
+    SignedDecimal,
+}
+
+/// What a focused region's text is, for platforms that offer saved values:
+/// password managers, and iOS's Password AutoFill.
+///
+/// The variants are the credential tokens of the HTML `autocomplete` attribute
+/// (<https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill>);
+/// [`TextContentType::Unspecified`] means "emit no hint".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextContentType {
+    /// Nothing the platform could offer a saved value for.
+    #[default]
+    Unspecified,
+    /// An account's name.
+    Username,
+    /// An account's existing password.
+    CurrentPassword,
+    /// A password being chosen.
+    NewPassword,
 }
 
 /// The variables that can be configured when creating a new window
@@ -3323,6 +3488,20 @@ impl From<&str> for PromptButton {
             _ => PromptButton::Other(SharedString::from(value.to_owned())),
         }
     }
+}
+
+/// A haptic the platform plays for something the person did, after the
+/// kinds iOS offers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HapticFeedback {
+    /// A value or a choice changed: a toggle, a picker's step.
+    Selection,
+    /// A small physical event: a swipe passing its threshold.
+    Light,
+    /// A moderate one: a held press opening a menu.
+    Medium,
+    /// Something finished well.
+    Success,
 }
 
 /// The style of the cursor (pointer)

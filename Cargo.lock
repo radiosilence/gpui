@@ -2117,7 +2117,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui"
+name = "gpui-koan"
 version = "0.3.0"
 dependencies = [
  "accesskit",
@@ -2137,16 +2137,16 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "getrandom 0.3.4",
- "gpui-macros",
+ "gpui-koan-macros",
+ "gpui-koan-platform",
+ "gpui-koan-shared-string",
+ "gpui-koan-util",
+ "gpui-koan-web",
  "gpui_bench_metrics",
  "gpui_http_client",
- "gpui_platform",
- "gpui_platform_web",
  "gpui_refineable",
  "gpui_scheduler",
- "gpui_shared_string",
  "gpui_sum_tree",
- "gpui_util",
  "hdrhistogram",
  "heapless",
  "icu_segmenter",
@@ -2200,14 +2200,293 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui-macros"
+name = "gpui-koan-apple"
 version = "0.3.0"
 dependencies = [
- "gpui",
+ "anyhow",
+ "async-task",
+ "block2 0.6.2",
+ "cbindgen",
+ "core-foundation",
+ "core-foundation-sys",
+ "core-graphics",
+ "core-text",
+ "dispatch2",
+ "etagere",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-util",
+ "libc",
+ "log",
+ "mach2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-security",
+ "parking_lot",
+ "pathfinder_geometry",
+ "smallvec",
+ "thiserror 2.0.21",
+ "zed-font-kit",
+]
+
+[[package]]
+name = "gpui-koan-d3d11"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "etagere",
+ "find-msvc-tools",
+ "gpui-koan",
+ "gpui-koan-util",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "windows",
+]
+
+[[package]]
+name = "gpui-koan-ios"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-apple",
+ "gpui-koan-platform",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-ui-kit",
+ "objc2-uniform-type-identifiers",
+ "parking_lot",
+ "raw-window-handle",
+ "slotmap",
+ "uuid",
+]
+
+[[package]]
+name = "gpui-koan-linux"
+version = "0.3.0"
+dependencies = [
+ "accesskit",
+ "accesskit_unix",
+ "anyhow",
+ "as-raw-xcb-connection",
+ "ashpd",
+ "async-io",
+ "async-process",
+ "bytemuck",
+ "calloop",
+ "calloop-wayland-source",
+ "filedescriptor",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-util",
+ "gpui-koan-wgpu",
+ "gpui_http_client",
+ "libc",
+ "log",
+ "memmap2",
+ "notify-rust",
+ "oo7",
+ "open",
+ "parking_lot",
+ "raw-window-handle",
+ "smallvec",
+ "url",
+ "uuid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-cursor",
+ "wayland-protocols",
+ "wayland-protocols-plasma",
+ "wayland-protocols-wlr",
+ "x11rb",
+ "xkbcommon",
+ "zed-xim",
+]
+
+[[package]]
+name = "gpui-koan-macos"
+version = "0.3.0"
+dependencies = [
+ "accesskit",
+ "accesskit_macos",
+ "anyhow",
+ "block2 0.6.2",
+ "core-foundation",
+ "core-foundation-sys",
+ "core-graphics",
+ "ctor",
+ "dispatch2",
+ "foreign-types",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-apple",
+ "gpui-koan-util",
+ "gpui_scheduler",
+ "itertools 0.14.0",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-uniform-type-identifiers",
+ "objc2-user-notifications",
+ "parking_lot",
+ "raw-window-handle",
+ "semver",
+ "serde_json",
+ "smallvec",
+ "strum",
+ "uuid",
+]
+
+[[package]]
+name = "gpui-koan-macros"
+version = "0.3.0"
+dependencies = [
+ "gpui-koan",
  "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "gpui-koan-platform"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "console_error_panic_hook",
+ "criterion",
+ "gpui-koan",
+ "gpui-koan-ios",
+ "gpui-koan-linux",
+ "gpui-koan-macos",
+ "gpui-koan-platform",
+ "gpui-koan-web",
+ "gpui-koan-wgpu",
+ "gpui-koan-windows",
+ "gpui_bench_metrics",
+]
+
+[[package]]
+name = "gpui-koan-shared-string"
+version = "0.3.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "smol_str",
+]
+
+[[package]]
+name = "gpui-koan-util"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "rustc-hash 2.1.4",
+ "which",
+]
+
+[[package]]
+name = "gpui-koan-web"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "console_error_panic_hook",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-util",
+ "gpui-koan-wgpu",
+ "gpui_http_client",
+ "gpui_scheduler",
+ "js-sys",
+ "log",
+ "parking_lot",
+ "raw-window-handle",
+ "smallvec",
+ "unicode-properties",
+ "unicode-script",
+ "unicode-segmentation",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm_thread",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "gpui-koan-wgpu"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cosmic-text",
+ "criterion",
+ "etagere",
+ "gpui-koan",
+ "gpui-koan-util",
+ "itertools 0.14.0",
+ "js-sys",
+ "log",
+ "naga",
+ "parking_lot",
+ "profiling",
+ "raw-window-handle",
+ "smallvec",
+ "swash",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode-segmentation",
+ "web-sys",
+ "wgpu",
+ "zed-font-kit",
+]
+
+[[package]]
+name = "gpui-koan-windows"
+version = "0.3.0"
+dependencies = [
+ "accesskit",
+ "accesskit_windows",
+ "anyhow",
+ "dunce",
+ "embed-resource",
+ "futures",
+ "gpui-koan",
+ "gpui-koan-d3d11",
+ "gpui-koan-util",
+ "gpui-koan-windows",
+ "gpui_scheduler",
+ "image",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "smallvec",
+ "unicode-bidi",
+ "uuid",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+ "windows-registry",
 ]
 
 [[package]]
@@ -2248,267 +2527,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_platform"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "console_error_panic_hook",
- "criterion",
- "gpui",
- "gpui_bench_metrics",
- "gpui_platform",
- "gpui_platform_ios",
- "gpui_platform_linux",
- "gpui_platform_macos",
- "gpui_platform_web",
- "gpui_platform_windows",
- "gpui_renderer_wgpu",
-]
-
-[[package]]
-name = "gpui_platform_apple"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-task",
- "block2 0.6.2",
- "cbindgen",
- "core-foundation",
- "core-foundation-sys",
- "core-graphics",
- "core-text",
- "dispatch2",
- "etagere",
- "futures",
- "gpui",
- "gpui_util",
- "libc",
- "log",
- "mach2",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-security",
- "parking_lot",
- "pathfinder_geometry",
- "smallvec",
- "thiserror 2.0.21",
- "zed-font-kit",
-]
-
-[[package]]
-name = "gpui_platform_ios"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "futures",
- "gpui",
- "gpui_platform",
- "gpui_platform_apple",
- "log",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-ui-kit",
- "parking_lot",
- "raw-window-handle",
- "slotmap",
- "uuid",
-]
-
-[[package]]
-name = "gpui_platform_linux"
-version = "0.3.0"
-dependencies = [
- "accesskit",
- "accesskit_unix",
- "anyhow",
- "as-raw-xcb-connection",
- "ashpd",
- "async-io",
- "async-process",
- "bytemuck",
- "calloop",
- "calloop-wayland-source",
- "filedescriptor",
- "futures",
- "gpui",
- "gpui_http_client",
- "gpui_renderer_wgpu",
- "gpui_util",
- "libc",
- "log",
- "memmap2",
- "notify-rust",
- "oo7",
- "open",
- "parking_lot",
- "raw-window-handle",
- "smallvec",
- "url",
- "uuid",
- "wayland-backend",
- "wayland-client",
- "wayland-cursor",
- "wayland-protocols",
- "wayland-protocols-plasma",
- "wayland-protocols-wlr",
- "x11rb",
- "xkbcommon",
- "zed-xim",
-]
-
-[[package]]
-name = "gpui_platform_macos"
-version = "0.3.0"
-dependencies = [
- "accesskit",
- "accesskit_macos",
- "anyhow",
- "block2 0.6.2",
- "core-foundation",
- "core-foundation-sys",
- "core-graphics",
- "ctor",
- "dispatch2",
- "foreign-types",
- "futures",
- "gpui",
- "gpui_platform_apple",
- "gpui_scheduler",
- "gpui_util",
- "itertools 0.14.0",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-graphics",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-uniform-type-identifiers",
- "objc2-user-notifications",
- "parking_lot",
- "raw-window-handle",
- "semver",
- "serde_json",
- "smallvec",
- "strum",
- "uuid",
-]
-
-[[package]]
-name = "gpui_platform_web"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "console_error_panic_hook",
- "futures",
- "gpui",
- "gpui_http_client",
- "gpui_renderer_wgpu",
- "gpui_scheduler",
- "gpui_util",
- "js-sys",
- "log",
- "parking_lot",
- "raw-window-handle",
- "smallvec",
- "unicode-properties",
- "unicode-script",
- "unicode-segmentation",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm_thread",
- "web-sys",
- "web-time",
-]
-
-[[package]]
-name = "gpui_platform_windows"
-version = "0.3.0"
-dependencies = [
- "accesskit",
- "accesskit_windows",
- "anyhow",
- "dunce",
- "embed-resource",
- "futures",
- "gpui",
- "gpui_platform_windows",
- "gpui_renderer_d3d11",
- "gpui_scheduler",
- "gpui_util",
- "image",
- "itertools 0.14.0",
- "log",
- "parking_lot",
- "rand 0.9.5",
- "raw-window-handle",
- "smallvec",
- "unicode-bidi",
- "uuid",
- "windows",
- "windows-core",
- "windows-numerics",
- "windows-registry",
-]
-
-[[package]]
 name = "gpui_refineable"
 version = "0.3.0"
 dependencies = [
  "gpui_derive_refineable",
-]
-
-[[package]]
-name = "gpui_renderer_d3d11"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "etagere",
- "find-msvc-tools",
- "gpui",
- "gpui_util",
- "itertools 0.14.0",
- "log",
- "parking_lot",
- "windows",
-]
-
-[[package]]
-name = "gpui_renderer_wgpu"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "cosmic-text",
- "criterion",
- "etagere",
- "gpui",
- "gpui_util",
- "itertools 0.14.0",
- "js-sys",
- "log",
- "naga",
- "parking_lot",
- "profiling",
- "raw-window-handle",
- "smallvec",
- "swash",
- "unicode-bidi",
- "unicode-script",
- "unicode-segmentation",
- "web-sys",
- "wgpu",
- "zed-font-kit",
 ]
 
 [[package]]
@@ -2526,15 +2548,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_shared_string"
-version = "0.3.0"
-dependencies = [
- "schemars",
- "serde",
- "smol_str",
-]
-
-[[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
 dependencies = [
@@ -2547,22 +2560,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_util"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "log",
- "rustc-hash 2.1.4",
- "which",
-]
-
-[[package]]
 name = "gpui_visual_tests"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "gpui",
- "gpui_platform",
+ "gpui-koan",
+ "gpui-koan-platform",
  "gpui_visual_tests",
  "image",
  "serde",
@@ -3930,6 +3933,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "objc2-uniform-type-identifiers",
 ]
 
 [[package]]

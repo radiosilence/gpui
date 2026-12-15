@@ -40,6 +40,132 @@ const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders_subpixel.wgsl"),
 );
 
+/// The dynamic colour table's size in bytes: four floats per entry.
+const DYNAMIC_COLORS_BYTES: u64 = (gpui::DYNAMIC_COLORS * 16) as u64;
+
+/// What a program's `shade` is compiled between: the globals, the instance
+/// and the image sampler. Storage buffers only; the WebGL path draws no
+/// shaders.
+const SHADER_PRELUDE: &str = r#"
+struct GlobalParams {
+    viewport_size: vec2<f32>,
+    path_paint_base: u32,
+    path_curve_base: u32,
+    depth_scale: f32,
+    quad_count: u32,
+    premultiplied_alpha: u32,
+    pad: u32,
+}
+
+struct ShaderInstance {
+    bounds: vec4<f32>,
+    clip: vec4<f32>,
+    uniforms: array<vec4<f32>, UNIFORM_BLOCKS>,
+    time: vec4<f32>,
+    tile: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> globals: GlobalParams;
+@group(1) @binding(0) var<storage, read> b_shaders: array<ShaderInstance>;
+@group(2) @binding(0) var t_shader_image: texture_2d<f32>;
+@group(2) @binding(1) var s_shader_image: sampler;
+
+// The quad's image at `uv`, 0 to 1 across it, filtered and kept off the
+// texels around its tile in the atlas. Past the texture's edge it is clear,
+// as a layer group's texture holds only its visible part.
+fn sample_image(tile: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let extent = vec2<f32>(textureDimensions(t_shader_image, 0));
+    let raw = tile.xy + uv * tile.zw;
+    if (any(raw < vec2<f32>(0.0)) || any(raw > extent)) {
+        return vec4<f32>(0.0);
+    }
+    let at = clamp(raw, tile.xy + 0.5, tile.xy + tile.zw - 0.5);
+    return textureSampleLevel(t_shader_image, s_shader_image, at / extent, 0.0);
+}
+
+"#;
+
+const SHADER_MAIN: &str = r#"
+struct ShaderVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) instance: u32,
+}
+
+@vertex
+fn shader_vertex(
+    @builtin(vertex_index) vertex_id: u32,
+    @builtin(instance_index) instance_id: u32,
+) -> ShaderVarying {
+    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let s = b_shaders[instance_id];
+    let p = s.bounds.xy + unit * s.bounds.zw;
+    var out: ShaderVarying;
+    out.position = vec4<f32>(
+        p / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0),
+        0.0,
+        1.0,
+    );
+    out.local = unit * s.bounds.zw;
+    out.instance = instance_id;
+    return out;
+}
+
+@fragment
+fn shader_fragment(input: ShaderVarying) -> @location(0) vec4<f32> {
+    let s = b_shaders[input.instance];
+    let p = input.position.xy;
+    if (any(p < s.clip.xy) || any(p > s.clip.xy + s.clip.zw)) {
+        discard;
+    }
+    var color = shade(input.local, s.bounds.zw, s.time.x, s.uniforms, s.tile);
+    if (globals.premultiplied_alpha != 0u) {
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
+    return color;
+}
+"#;
+
+/// A layer read back texel for texel.
+const COMPOSE_SOURCE: &str = r#"
+@group(0) @binding(0) var t_layer: texture_2d<f32>;
+@group(0) @binding(1) var s_layer: sampler;
+
+@vertex
+fn compose_vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn compose_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(t_layer, vec2<i32>(position.xy), 0);
+}
+"#;
+
+/// A program's whole module.
+fn shader_source(program: &gpui::ShaderProgram) -> String {
+    let prelude =
+        SHADER_PRELUDE.replace("UNIFORM_BLOCKS", &(gpui::SHADER_UNIFORMS / 4).to_string());
+    format!("{prelude}\n{}\n{SHADER_MAIN}", program.wgsl)
+}
+
+/// Blended as GPUI's own pipelines are for the surface.
+fn shader_color_target_state(
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(match alpha_mode {
+            wgpu::CompositeAlphaMode::PreMultiplied => {
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+            }
+            _ => wgpu::BlendState::ALPHA_BLENDING,
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
 const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
@@ -203,7 +329,40 @@ struct WgpuResources {
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
+    dynamic_colors_buffer: wgpu::Buffer,
+    /// The dynamic colour table as the last present uploaded it, and the
+    /// entries that changed at this present.
+    dynamic_colors: Vec<f32>,
+    dynamic_changed: gpui::DynamicColorSet,
     instance_data: InstanceData,
+    /// Each shader program's pipeline, by the program's address, compiled
+    /// the first time it is drawn (`None` for one that failed, not tried
+    /// again), the target they draw to, and what a quad with no image
+    /// samples.
+    shader_pipelines: FxHashMap<usize, Option<wgpu::RenderPipeline>>,
+    shader_color_target: wgpu::ColorTargetState,
+    blank_texture_bind_group: wgpu::BindGroup,
+    /// The last frame drawn as the layers its shaders are drawn between,
+    /// which each present composes with the shaders, and the pipelines that
+    /// lay a layer down.
+    shader_layers: ShaderLayers,
+    /// Each layer group's texture.
+    layer_groups: ShaderLayers,
+    /// Whether drawing a scene drops the atlas bind groups it does not use:
+    /// not while a layer group is drawn, which would drop the window's and
+    /// the other groups' each frame.
+    prune_bind_groups: bool,
+    compose_pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+}
+
+/// A frame's layers, `None` for a blank one.
+#[derive(Default)]
+struct ShaderLayers {
+    generation: u64,
+    size: (u32, u32),
+    layers: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+    /// For layer groups: whether each moved when last drawn.
+    moving: Vec<bool>,
 }
 
 struct CachedTextureBindGroup {
@@ -224,9 +383,11 @@ struct WgpuRendererCore {
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
-    depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    /// Depth buffers by size, the most recently used last: the window's and
+    /// its layer groups'.
+    depth_textures: Vec<DepthTexture>,
+    /// The format drawn to: the headless renderer's render target, and the
+    /// shader layers and layer groups composed into the frame.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -607,6 +768,18 @@ impl WgpuRendererCore {
                             min_binding_size: NonZeroU64::new(
                                 std::mem::size_of::<GammaParams>() as u64
                             ),
+                        },
+                        count: None,
+                    },
+                    // The dynamic colour table, read by the stock shaders'
+                    // vertices and by path rasterisation's fragments.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(DYNAMIC_COLORS_BYTES),
                         },
                         count: None,
                     },
@@ -1100,6 +1273,11 @@ impl WgpuRenderer {
             return;
         };
         core.rebuild_pipelines(format, new_alpha_mode);
+        let resources = &mut core.resources;
+        // Shaders compile again for the new blending.
+        resources.shader_color_target = shader_color_target_state(format, new_alpha_mode);
+        resources.shader_pipelines.clear();
+        resources.shader_layers = ShaderLayers::default();
 
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
@@ -1212,9 +1390,22 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) =
+        let premultiplied_alpha =
+            self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+        core.refresh_dynamic_colors(scene);
+        // Each layer group drawn into its texture first.
+        if let Err(error) = core.draw_layer_groups(scene, size) {
+            log::error!("failed to draw layer groups: {error:#}");
+        }
+        // A scene with shaders is drawn once as the layers they are drawn
+        // between, and each present composes them with the shaders.
+        let rendered = if scene.shader_layers.is_some() && !core.uses_texture_instance_data {
+            core.compose_frame(scene, &frame_view, size, premultiplied_alpha)
+        } else {
+            core.resources.shader_layers = ShaderLayers::default();
             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        };
+        if let Err(error) = rendered {
             log::error!("{error:#}");
             return false;
         }
@@ -1263,6 +1454,12 @@ impl WgpuRendererCore {
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals_buffer"),
             size: gamma_offset + gamma_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dynamic_colors_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dynamic_colors"),
+            size: DYNAMIC_COLORS_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1325,9 +1522,46 @@ impl WgpuRendererCore {
                         size: NonZeroU64::new(gamma_size),
                     }),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dynamic_colors_buffer.as_entire_binding(),
+                },
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let shader_color_target = shader_color_target_state(target_format, alpha_mode);
+        let blank_texture_bind_group = {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blank_texture"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blank_texture_bind_group"),
+                layout: &bind_group_layouts.texture,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                    },
+                ],
+            })
+        };
 
         Self {
             resources: WgpuResources {
@@ -1339,7 +1573,17 @@ impl WgpuRendererCore {
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
                 globals_bind_group,
+                dynamic_colors_buffer,
+                dynamic_colors: Vec::new(),
+                dynamic_changed: Default::default(),
                 instance_data,
+                shader_pipelines: FxHashMap::default(),
+                shader_color_target,
+                blank_texture_bind_group,
+                shader_layers: ShaderLayers::default(),
+                layer_groups: ShaderLayers::default(),
+                prune_bind_groups: true,
+                compose_pipelines: None,
             },
             atlas,
             gamma_offset,
@@ -1352,8 +1596,7 @@ impl WgpuRendererCore {
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
-            depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            depth_textures: Vec::new(),
             target_format,
             max_texture_size,
         }
@@ -1368,6 +1611,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1462,10 +1706,29 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        // Shader quads, their uniforms as they are for this present.
+        let shader_instances = if self.uses_texture_instance_data || scene.shaders.is_empty() {
+            None
+        } else {
+            for shader in &scene.shaders {
+                self.prepare_shader_pipeline(shader.program);
+            }
+            let now = scene.present_time();
+            let instances: Vec<gpui::ShaderInstance> = scene
+                .shaders
+                .iter()
+                .map(|shader| gpui::ShaderInstance::of(shader, now))
+                .collect();
+            Some(self.write_instance_binding(
+                "shaders_bind_group",
+                &mut instance_offset,
+                &instances,
+            )?)
+        };
         self.ensure_depth_texture(size);
         let depth_view = &self
-            .depth_texture
-            .as_ref()
+            .depth_textures
+            .last()
             .context("depth texture missing")?
             .view;
         // Quads are written first, so their instance indices are their
@@ -1609,6 +1872,27 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // Not drawn here: the background painted over a backdrop
+                    // blur is drawn alone.
+                    PrimitiveBatch::BackdropBlurs(_) => {}
+                    // None on the WebGL path.
+                    PrimitiveBatch::Shaders {
+                        program,
+                        texture,
+                        group,
+                        range,
+                    } => {
+                        if let Some(instances) = &shader_instances {
+                            self.draw_shaders(
+                                instances,
+                                program,
+                                texture,
+                                group,
+                                instance_range(range),
+                                &mut pass,
+                            );
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1624,13 +1908,17 @@ impl WgpuRendererCore {
         Ok(())
     }
 
+    /// Makes the depth buffer for `size` the last of `depth_textures`.
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
-        if let Some(depth_texture) = &self.depth_texture
-            && depth_texture.texture.width() == width
-            && depth_texture.texture.height() == height
+        if let Some(index) = self
+            .depth_textures
+            .iter()
+            .position(|depth| depth.texture.width() == width && depth.texture.height() == height)
         {
+            let depth = self.depth_textures.remove(index);
+            self.depth_textures.push(depth);
             return;
         }
         let usage = if self.transient_attachments {
@@ -1657,7 +1945,10 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.depth_texture = Some(DepthTexture { texture, view });
+        if self.depth_textures.len() >= 8 {
+            self.depth_textures.remove(0);
+        }
+        self.depth_textures.push(DepthTexture { texture, view });
     }
 
     fn write_instances(
@@ -1731,6 +2022,10 @@ impl WgpuRendererCore {
                 PrimitiveBatch::MonochromeSprites { texture_id, .. }
                 | PrimitiveBatch::SubpixelSprites { texture_id, .. }
                 | PrimitiveBatch::PolychromeSprites { texture_id, .. } => texture_id,
+                PrimitiveBatch::Shaders {
+                    texture: Some(texture_id),
+                    ..
+                } => texture_id,
                 _ => continue,
             };
             if !texture_ids.contains(&texture_id) {
@@ -1738,9 +2033,30 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources_mut()
-            .atlas_texture_bind_groups
-            .retain(|texture_id, _| texture_ids.contains(texture_id));
+        // What the scene's layer groups use is kept too, and a group's own
+        // drawing drops nothing.
+        for group in &scene.layer_groups {
+            for batch in group.batches() {
+                let texture_id = match batch {
+                    PrimitiveBatch::MonochromeSprites { texture_id, .. }
+                    | PrimitiveBatch::SubpixelSprites { texture_id, .. }
+                    | PrimitiveBatch::PolychromeSprites { texture_id, .. } => texture_id,
+                    PrimitiveBatch::Shaders {
+                        texture: Some(texture_id),
+                        ..
+                    } => texture_id,
+                    _ => continue,
+                };
+                if !texture_ids.contains(&texture_id) {
+                    texture_ids.push(texture_id);
+                }
+            }
+        }
+        if self.resources().prune_bind_groups {
+            self.resources_mut()
+                .atlas_texture_bind_groups
+                .retain(|texture_id, _| texture_ids.contains(texture_id));
+        }
 
         for texture_id in texture_ids {
             let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
@@ -1758,6 +2074,37 @@ impl WgpuRendererCore {
                 continue;
             }
 
+            let bind_group =
+                self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
+            self.resources_mut().atlas_texture_bind_groups.insert(
+                texture_id,
+                CachedTextureBindGroup {
+                    texture_generation: texture_info.generation,
+                    bind_group,
+                },
+            );
+        }
+    }
+
+    /// A bind group for each shader's image, current with its atlas texture;
+    /// unlike `prepare_texture_bind_groups`, nothing else is looked at or
+    /// dropped.
+    fn prepare_shader_textures(&mut self, scene: &Scene) {
+        for shader in &scene.shaders {
+            let Some(texture_id) = shader.image.as_ref().map(|t| t.texture_id) else {
+                continue;
+            };
+            let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
+                continue;
+            };
+            let current = self
+                .resources()
+                .atlas_texture_bind_groups
+                .get(&texture_id)
+                .is_some_and(|cached| cached.texture_generation == texture_info.generation);
+            if current {
+                continue;
+            }
             let bind_group =
                 self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
             self.resources_mut().atlas_texture_bind_groups.insert(
@@ -1814,6 +2161,514 @@ impl WgpuRendererCore {
                 ..sprite_instances.first_instance + range.end,
         );
         Ok(())
+    }
+
+    /// Fills the dynamic colour table for this present, uploads it, and
+    /// notes which entries changed since the last.
+    fn refresh_dynamic_colors(&mut self, scene: &Scene) {
+        gpui::refresh_dynamic_colors(scene.present_time());
+        let mut table = Vec::new();
+        gpui::dynamic_colors_frame(&mut table);
+        let resources = self.resources_mut();
+        resources.dynamic_changed = gpui::changed_dynamic_colors(&resources.dynamic_colors, &table);
+        if !resources.dynamic_changed.is_empty() {
+            resources.queue.write_buffer(
+                &resources.dynamic_colors_buffer,
+                0,
+                bytemuck::cast_slice(&table),
+            );
+        }
+        resources.dynamic_colors = table;
+    }
+
+    /// Each layer group's scene drawn into a texture of its own, over
+    /// clear: the visible part of the shader composing it, its content moved
+    /// to the texture's origin, or the window's size for one holding paths or
+    /// too large. A group is drawn again when the frame is new or when
+    /// `Scene::layer_group_stale` says so. Groups nested in others are drawn
+    /// first, as their composing shader is in the enclosing group's scene. A
+    /// texture keeps its bind group while its size holds.
+    fn draw_layer_groups(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        if scene.layer_groups.is_empty() {
+            self.resources_mut().layer_groups = ShaderLayers::default();
+            return Ok(());
+        }
+        let now = scene.present_time();
+        let new_frame = self.resources().layer_groups.generation != scene.generation;
+        let count = scene.layer_groups.len();
+        let mut moving = std::mem::take(&mut self.resources_mut().layer_groups.moving);
+        if new_frame {
+            moving.clear();
+        }
+        moving.resize(count, false);
+        let mut redrawn = vec![false; count];
+        let extents: Vec<Size<DevicePixels>> = scene
+            .layer_group_frames
+            .iter()
+            .map(|frame| match frame {
+                Some(frame) => Size {
+                    width: DevicePixels((frame.size.width.0.ceil() as i32).max(1)),
+                    height: DevicePixels((frame.size.height.0.ceil() as i32).max(1)),
+                },
+                None => size,
+            })
+            .collect();
+        let mut held = std::mem::take(&mut self.resources_mut().layer_groups.layers);
+        held.resize_with(scene.layer_groups.len(), || None);
+        self.resources_mut().prune_bind_groups = false;
+        let mut result = Ok(());
+        for index in (0..scene.layer_groups.len()).rev() {
+            let group = &scene.layer_groups[index];
+            if group.is_blank() {
+                held[index] = None;
+                continue;
+            }
+            let extent = extents[index];
+            let (width, height) = (extent.width.0 as u32, extent.height.0 as u32);
+            let fits = held[index]
+                .as_ref()
+                .is_some_and(|(t, _)| t.width() == width && t.height() == height);
+            let changed = self.resources().dynamic_changed.clone();
+            let stale = scene.layer_group_stale(index, now, &changed, &mut moving[index], &redrawn);
+            if fits && !new_frame && !stale {
+                continue;
+            }
+            redrawn[index] = true;
+            let (texture, bind_group) = match held[index].take().filter(|_| fits) {
+                Some(kept) => kept,
+                None => {
+                    let resources = self.resources();
+                    let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("layer_group"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.target_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let bind_group = self.create_texture_bind_group("layer_group", &view);
+                    (texture, bind_group)
+                }
+            };
+            // The groups so far in place, which a group nested in this one
+            // is (higher indices first).
+            self.resources_mut().layer_groups.layers = held.clone();
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            if let Err(error) =
+                self.render_frame(group, &view, extent, wgpu::Color::TRANSPARENT, None)
+            {
+                result = Err(error);
+            }
+            held[index] = Some((texture, bind_group));
+        }
+        self.resources_mut().prune_bind_groups = true;
+        let groups = &mut self.resources_mut().layer_groups;
+        groups.layers = held;
+        groups.moving = moving;
+        groups.generation = scene.generation;
+        groups.size = (size.width.0 as u32, size.height.0 as u32);
+        result
+    }
+
+    /// Composes the scene's layers and shaders into `target`, drawing the
+    /// layers first if this scene's are not drawn yet, with the shaders'
+    /// uniforms as they stand when the present reaches the screen.
+    fn compose_frame(
+        &mut self,
+        scene: &Scene,
+        target: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        premultiplied_alpha: bool,
+    ) -> Result<()> {
+        let at = scene.present_time();
+        let plan = scene.shader_layers.as_deref().context("no shader layers")?;
+        let extent = (size.width.0 as u32, size.height.0 as u32);
+        let held = &self.resources.shader_layers;
+        if held.generation != scene.generation
+            || held.size != extent
+            || held.layers.is_empty()
+            || held.layers.len() != plan.layers.len()
+        {
+            let mut pool: Vec<(wgpu::Texture, wgpu::BindGroup)> =
+                if self.resources.shader_layers.size == extent {
+                    std::mem::take(&mut self.resources.shader_layers.layers)
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let mut drawn = Vec::with_capacity(plan.layers.len());
+            for layer in &plan.layers {
+                if layer.is_blank() {
+                    drawn.push(None);
+                    continue;
+                }
+                let (texture, bind_group) = match pool.pop() {
+                    Some(held) => held,
+                    None => {
+                        let resources = self.resources();
+                        let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("shader_layer"),
+                            size: wgpu::Extent3d {
+                                width: extent.0,
+                                height: extent.1,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: self.target_format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        });
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let bind_group = self.create_texture_bind_group("shader_layer", &view);
+                        (texture, bind_group)
+                    }
+                };
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                // Every layer over a clear texture, which leaves its colours
+                // premultiplied; queued before the compose that reads them.
+                self.render_frame(layer, &view, size, wgpu::Color::TRANSPARENT, None)?;
+                drawn.push(Some((texture, bind_group)));
+            }
+            self.resources_mut().shader_layers = ShaderLayers {
+                generation: scene.generation,
+                size: extent,
+                layers: drawn,
+                moving: Vec::new(),
+            };
+        } else {
+            // A held layer drawn in a dynamic colour that changed is drawn
+            // again; the rest are kept.
+            for (k, layer) in plan.layers.iter().enumerate() {
+                if !layer
+                    .dynamic_colors
+                    .intersects(&self.resources().dynamic_changed)
+                {
+                    continue;
+                }
+                let Some(view) =
+                    self.resources().shader_layers.layers[k]
+                        .as_ref()
+                        .map(|(texture, _)| {
+                            texture.create_view(&wgpu::TextureViewDescriptor::default())
+                        })
+                else {
+                    continue;
+                };
+                // After the last compose that read it: the same queue.
+                self.render_frame(layer, &view, size, wgpu::Color::TRANSPARENT, None)?;
+            }
+        }
+        if self.resources().compose_pipelines.is_none() {
+            let pipelines = self.create_compose_pipelines();
+            self.resources_mut().compose_pipelines = Some(pipelines);
+        }
+
+        self.atlas.before_frame();
+        let globals = GlobalParams {
+            viewport_size: [size.width.0 as f32, size.height.0 as f32],
+            path_paint_base: 0,
+            path_curve_base: 0,
+            depth_scale: 0.0,
+            quad_count: 0,
+            premultiplied_alpha: premultiplied_alpha as u32,
+            pad: 0,
+        };
+        self.resources.queue.write_buffer(
+            &self.resources.globals_buffer,
+            0,
+            bytemuck::bytes_of(&globals),
+        );
+        // Only the shaders' own images: the layers' were prepared as they
+        // were drawn, and a present walks nothing but the quads.
+        self.prepare_shader_textures(scene);
+        for shader in &scene.shaders {
+            self.prepare_shader_pipeline(shader.program);
+        }
+        let instances: Vec<gpui::ShaderInstance> = scene
+            .shaders
+            .iter()
+            .map(|shader| gpui::ShaderInstance::of(shader, at))
+            .collect();
+        let mut instance_offset = 0;
+        let instances =
+            self.write_instance_binding("shaders_bind_group", &mut instance_offset, &instances)?;
+
+        self.ensure_depth_texture(size);
+        let resources = self.resources();
+        let depth_view = &self
+            .depth_textures
+            .last()
+            .context("depth texture missing")?
+            .view;
+        let (copy, over) = resources
+            .compose_pipelines
+            .as_ref()
+            .context("missing compose pipelines")?;
+        let layers = &resources.shader_layers.layers;
+        let mut encoder =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("compose"),
+                });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("compose"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            // Nothing here is ordered by depth: the shaders, tested as in a
+            // frame's pass, are drawn in front of the cleared buffer.
+            pass.set_viewport(
+                0.0,
+                0.0,
+                size.width.0 as f32,
+                size.height.0 as f32,
+                1.0,
+                1.0,
+            );
+            if let Some(Some((_, first))) = layers.first() {
+                pass.set_pipeline(copy);
+                pass.set_bind_group(0, first, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for (k, group) in plan.groups.iter().enumerate() {
+                let mut start = group.start;
+                while start < group.end {
+                    let head = &scene.shaders[start];
+                    let key = |s: &gpui::PaintShader| {
+                        (
+                            s.program as *const gpui::ShaderProgram,
+                            s.image.as_ref().map(|t| t.texture_id),
+                            s.group,
+                        )
+                    };
+                    // A layer group's shader is drawn alone, with its texture.
+                    let end = scene.shaders[start..group.end]
+                        .iter()
+                        .position(|s| key(s) != key(head) || s.group.is_some())
+                        .map_or(group.end, |n| (start + n).max(start + 1));
+                    self.draw_shaders(
+                        &instances,
+                        head.program,
+                        head.image.as_ref().map(|t| t.texture_id),
+                        head.group,
+                        start as u32..end as u32,
+                        &mut pass,
+                    );
+                    start = end;
+                }
+                if let Some(Some((_, layer))) = layers.get(k + 1) {
+                    pass.set_pipeline(over);
+                    pass.set_bind_group(0, layer, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+        resources.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
+    /// A layer laid down as one triangle covering the target, read texel
+    /// for texel: replacing what is there for the first layer, over it for
+    /// the rest, whose colours are premultiplied.
+    fn create_compose_pipelines(&self) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let resources = self.resources();
+        let device = &resources.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compose"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSE_SOURCE.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compose"),
+            bind_group_layouts: &[Some(&resources.bind_group_layouts.texture)],
+            immediate_size: 0,
+        });
+        let pipeline = |blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("compose"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("compose_vertex"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("compose_fragment"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.target_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        (
+            pipeline(None),
+            pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
+        )
+    }
+
+    // A program's pipeline is compiled the first
+    // time it is drawn: its `shade` between the prelude and the entry points.
+    fn prepare_shader_pipeline(&mut self, program: &'static gpui::ShaderProgram) {
+        let key = program as *const gpui::ShaderProgram as usize;
+        if self.resources().shader_pipelines.contains_key(&key) {
+            return;
+        }
+        let resources = self.resources();
+        let device = &resources.device;
+        let source = shader_source(program);
+        // A program that does not compile is caught here rather than left to
+        // the device's error handler, which would read it as the device's.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let compiled = {
+            {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(program.name),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let layouts = &resources.bind_group_layouts;
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(program.name),
+                    bind_group_layouts: &[
+                        Some(&layouts.globals),
+                        Some(&layouts.instances),
+                        Some(&layouts.texture),
+                    ],
+                    immediate_size: 0,
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(program.name),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("shader_vertex"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("shader_fragment"),
+                        targets: &[Some(resources.shader_color_target.clone())],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    // Tested as GPUI's own primitives are: behind an opaque
+                    // quad drawn after it, nothing shows.
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            }
+        };
+        // Native backends report a scope's errors at once.
+        use std::future::Future as _;
+        let mut popped = std::pin::pin!(scope.pop());
+        let error = match popped
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(error) => error,
+            std::task::Poll::Pending => None,
+        };
+        let pipeline = match error {
+            None => Some(compiled),
+            Some(error) => {
+                log::error!("shader {} did not compile: {error}", program.name);
+                None
+            }
+        };
+        self.resources_mut().shader_pipelines.insert(key, pipeline);
+    }
+
+    fn draw_shaders(
+        &self,
+        instances: &InstanceBinding,
+        program: &'static gpui::ShaderProgram,
+        texture: Option<AtlasTextureId>,
+        group: Option<usize>,
+        range: Range<u32>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let resources = self.resources();
+        let key = program as *const gpui::ShaderProgram as usize;
+        let Some(Some(pipeline)) = resources.shader_pipelines.get(&key) else {
+            return;
+        };
+        let grouped = group.and_then(|g| resources.layer_groups.layers.get(g)?.as_ref());
+        let image = match (grouped, texture) {
+            (Some((_, bind_group)), _) => bind_group,
+            (None, Some(id)) => match resources.atlas_texture_bind_groups.get(&id) {
+                Some(cached) => &cached.bind_group,
+                // Released by the atlas: a stale paint, replaced soon.
+                None => return,
+            },
+            (None, None) => &resources.blank_texture_bind_group,
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+        pass.set_bind_group(1, &instances.bind_group, &[]);
+        pass.set_bind_group(2, image, &[]);
+        pass.draw(
+            0..4,
+            instances.first_instance + range.start..instances.first_instance + range.end,
+        );
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
@@ -2653,6 +3508,8 @@ impl WgpuHeadlessRenderer {
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
             .view
             .clone();
+        self.core.refresh_dynamic_colors(scene);
+        self.core.draw_layer_groups(scene, size)?;
         #[cfg(feature = "bench-support")]
         let recorded_frame = self.gpu_frame_profiler.is_some() && time_on_gpu;
         #[cfg(feature = "bench-support")]
@@ -2680,6 +3537,28 @@ impl WgpuHeadlessRenderer {
         }
         result?;
         Ok(())
+    }
+
+    /// Renders a scene as a window with shaders presents it, its layers
+    /// composed with the shaders, for checking against
+    /// `render_scene_to_image`.
+    pub fn compose_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        self.check_gpu_errors()?;
+        self.ensure_render_target(size)?;
+        let view = self
+            .render_target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
+            .view
+            .clone();
+        self.core.refresh_dynamic_colors(scene);
+        self.core.draw_layer_groups(scene, size)?;
+        self.core.compose_frame(scene, &view, size, false)?;
+        self.read_image()
     }
 
     /// Copies the current render target back to the CPU. Dimensions come from the
@@ -3191,6 +4070,174 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+
+    /// A rendered image's pixels as `[red, green, blue, alpha]`.
+    #[cfg(target_os = "linux")]
+    trait ReadPixels {
+        fn get_pixel(&self, x: u32, y: u32) -> Pixel;
+        fn as_raw(&self) -> &[u8];
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, PartialEq, Eq)]
+    struct Pixel([u8; 4]);
+
+    #[cfg(target_os = "linux")]
+    impl ReadPixels for gpui::BgraImage {
+        fn get_pixel(&self, x: u32, y: u32) -> Pixel {
+            let width = self.size().width.0 as usize;
+            let [blue, green, red, alpha] = self.pixels()[y as usize * width + x as usize];
+            Pixel([red, green, blue, alpha])
+        }
+
+        fn as_raw(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    // A shader quad is drawn where it was painted, by its program, from its
+    // uniforms, and clipped to its mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_shader_quads() -> anyhow::Result<()> {
+        static HALF: gpui::ShaderProgram = gpui::ShaderProgram {
+            name: "test-half",
+            msl: "",
+            wgsl: r#"
+fn shade(position: vec2<f32>, size: vec2<f32>, time: f32, u: array<vec4<f32>, 20>, tile: vec4<f32>) -> vec4<f32> {
+    if (position.x < size.x * u[0].x) {
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+"#,
+            prepare: None,
+        };
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        uniforms.set(0, 0.5);
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: Point {
+                x: ScaledPixels(x),
+                y: ScaledPixels(y),
+            },
+            size: Size {
+                width: ScaledPixels(w),
+                height: ScaledPixels(h),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::PaintShader {
+            order: 0,
+            bounds: rect(0.0, 0.0, 64.0, 32.0),
+            content_mask: ContentMask {
+                bounds: rect(0.0, 0.0, 64.0, 16.0),
+            },
+            program: &HALF,
+            uniforms: uniforms.clone(),
+            image: None,
+            group: None,
+            group_inset: Default::default(),
+        });
+        scene.finish();
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(32),
+        };
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        let red = |x, y| image.get_pixel(x, y).0[0] > 200;
+        assert!(red(8, 8), "the left half, inside the mask, is drawn");
+        assert!(
+            !red(48, 8),
+            "the right half is the program's to leave clear"
+        );
+        assert!(!red(8, 24), "below the mask is clipped");
+
+        uniforms.set(0, 1.0);
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        assert!(
+            image.get_pixel(48, 8).0[0] > 200,
+            "the uniforms are read afresh"
+        );
+        Ok(())
+    }
+
+    // A composed present gives the pixels a whole render does, with a quad
+    // over the shader and without, and follows the uniforms.
+    #[cfg(target_os = "linux")]
+    static SOLID: gpui::ShaderProgram = gpui::ShaderProgram {
+        name: "test-solid",
+        msl: "",
+        wgsl: r#"
+fn shade(position: vec2<f32>, size: vec2<f32>, time: f32, u: array<vec4<f32>, 20>, tile: vec4<f32>) -> vec4<f32> {
+    if (position.x < size.x * u[0].x) {
+        return vec4<f32>(1.0, 0.0, 0.0, 0.5);
+    }
+    return vec4<f32>(0.0);
+}
+"#,
+        prepare: None,
+    };
+
+    #[cfg(target_os = "linux")]
+    fn close(a: &gpui::BgraImage, b: &gpui::BgraImage) -> bool {
+        a.as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .all(|(x, y)| x.abs_diff(*y) <= 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shader_at(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uniforms: &Arc<gpui::ShaderUniforms>,
+    ) -> gpui::PaintShader {
+        let quad = solid_quad(x, y, w, h, gpui::red());
+        gpui::PaintShader {
+            order: 0,
+            bounds: quad.bounds,
+            content_mask: quad.content_mask,
+            program: &SOLID,
+            uniforms: uniforms.clone(),
+            image: None,
+            group: None,
+            group_inset: Default::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wgpu_composed_present_matches_a_whole_render() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        for covered in [false, true] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::blue()));
+            scene.insert_primitive(shader_at(8.0, 8.0, 32.0, 16.0, &uniforms));
+            let over = if covered {
+                solid_quad(30.0, 10.0, 20.0, 4.0, gpui::green())
+            } else {
+                solid_quad(50.0, 10.0, 10.0, 4.0, gpui::green())
+            };
+            scene.insert_primitive(over);
+            scene.finish();
+            let plan = scene.shader_layers.as_deref().expect("a plan");
+            assert_eq!(plan.layers[1].is_blank(), !covered);
+            uniforms.set(0, 0.5);
+            let whole = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            let composed = renderer.compose_scene_to_image(&scene, device_size(64, 32))?;
+            assert!(close(&whole, &composed), "covered: {covered}");
+            uniforms.set(0, 1.0);
+            let moved = renderer.compose_scene_to_image(&scene, device_size(64, 32))?;
+            assert_ne!(moved.as_raw(), composed.as_raw());
+            let whole = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            assert!(close(&whole, &moved), "covered: {covered}, moved");
+        }
+        Ok(())
     }
 
     #[test]

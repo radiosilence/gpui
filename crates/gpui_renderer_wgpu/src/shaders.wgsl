@@ -97,6 +97,8 @@ struct GammaParams {
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;
 @group(0) @binding(1) var<uniform> gamma_params: GammaParams;
+// The dynamic colour table: per entry, red, green, blue and alpha.
+@group(0) @binding(2) var<uniform> dynamic_colors: array<vec4<f32>, 255>;
 @group(2) @binding(0) var t_sprite: texture_2d<f32>;
 @group(2) @binding(1) var s_sprite: sampler;
 
@@ -416,14 +418,14 @@ fn prepare_background(background: Background) -> PreparedBackground {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
         // Converting the endpoints to Oklab once avoids converting at every
         // stop evaluation.
-        result.color0 = hsla_to_rgba(background.colors[0].color);
-        result.color1 = hsla_to_rgba(background.colors[1].color);
+        result.color0 = dynamic_rgba(background.colors[0].color);
+        result.color1 = dynamic_rgba(background.colors[1].color);
         if (background.color_space == 1u) {
             result.color0 = linear_srgb_to_oklab(srgba_to_linear(result.color0));
             result.color1 = linear_srgb_to_oklab(srgba_to_linear(result.color1));
         }
     } else {
-        result.color0 = hsla_to_rgba(background.solid);
+        result.color0 = dynamic_rgba(background.solid);
     }
 
     return result;
@@ -560,6 +562,7 @@ fn quad_depth(quad_id: u32) -> f32 {
 fn is_opaque_rectangle(quad: Quad) -> bool {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
+        && quad.background.solid.h < 2.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
 }
@@ -599,7 +602,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.position = to_device_position_impl(clipped.position);
     out.position.z = quad_depth(instance_id);
 
-    out.border_color = hsla_to_rgba(quad.border_color);
+    out.border_color = dynamic_rgba(quad.border_color);
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
@@ -1135,7 +1138,7 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     var out = ShadowVarying();
     let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.color = hsla_to_rgba(shadow.color);
+    out.color = dynamic_rgba(shadow.color);
     out.shadow_id = instance_id;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
@@ -1389,7 +1392,7 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     var out = UnderlineVarying();
     let clipped = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.color = hsla_to_rgba(underline.color);
+    out.color = dynamic_rgba(underline.color);
     out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, underline.wavy == 0u);
     out.bounds = vec4<f32>(underline.bounds.origin, underline.bounds.size);
     out.thicknesses = vec2<f32>(underline.thickness, underline.wave_thickness);
@@ -1455,7 +1458,7 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
-    out.color = hsla_to_rgba(sprite.color);
+    out.color = dynamic_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     return out;
@@ -1595,4 +1598,15 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         1.0);
 
     return ycbcr_to_RGB * y_cb_cr;
+}
+
+// A colour whose hue is 2 or more names entry `hue - 2` of the dynamic
+// colour table, its alpha scaling the entry's.
+fn dynamic_rgba(hsla: Hsla) -> vec4<f32> {
+    if (hsla.h < 2.0) {
+        return hsla_to_rgba(hsla);
+    }
+    var color = dynamic_colors[min(u32(hsla.h - 2.0), 254u)];
+    color.a *= hsla.a;
+    return color;
 }

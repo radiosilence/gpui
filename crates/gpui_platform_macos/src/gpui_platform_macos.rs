@@ -10,6 +10,7 @@ mod events;
 mod keyboard;
 mod pasteboard;
 mod quick_look;
+mod shader_presents;
 mod system_notifications;
 
 use gpui_platform_apple::metal_renderer as renderer;
@@ -43,6 +44,7 @@ pub(crate) use display_link::*;
 pub(crate) use gpui_platform_apple::{AppleActivity, AppleDispatcher, main_thread_marker};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
+pub(crate) use shader_presents::ShaderPresents;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;

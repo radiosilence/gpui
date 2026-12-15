@@ -1,5 +1,5 @@
 use crate::{
-    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+    BoolExt, MacDisplay, NSRange, NSStringExt, ShaderPresents, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
@@ -412,6 +412,25 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
     }
 }
 
+/// The window's accessibility hit test, passed on to its content view. The
+/// window answers it by default from its own children, which stop at the
+/// content view, so an assistive technology pointing into the window (the
+/// pointer, a touch on the trackpad) never reaches the nodes the view
+/// reports for the app's elements.
+extern "C" fn window_accessibility_hit_test(
+    this: &AnyObject,
+    _: Sel,
+    point: NSPoint,
+) -> *mut AnyObject {
+    unsafe {
+        let view: *mut AnyObject = msg_send![this, contentView];
+        if view.is_null() {
+            return ptr::null_mut();
+        }
+        msg_send![view, accessibilityHitTest: point]
+    }
+}
+
 unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyClass {
     unsafe {
         let mut decl = ClassBuilder::new(name, superclass).unwrap();
@@ -477,6 +496,11 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         );
 
         decl.add_method(sel!(close), close_window as extern "C" fn(_, Sel));
+
+        decl.add_method(
+            sel!(accessibilityHitTest:),
+            window_accessibility_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+        );
 
         decl.add_method(
             sel!(draggingEntered:),
@@ -671,6 +695,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    /// Presents of moving shaders off the main thread, with the view's link.
+    shader_presents: Option<Rc<ShaderPresents>>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -919,7 +945,12 @@ impl MacWindowState {
             return;
         }
         match &mut self.frame_source {
-            FrameSource::View(frames) => frames.resume(),
+            FrameSource::View(frames) => {
+                frames.resume();
+                if let Some(presents) = &self.shader_presents {
+                    presents.start();
+                }
+            }
             FrameSource::DisplayLink(frame_source) => {
                 if let Some(existing) = frame_source.as_mut() {
                     existing.stop();
@@ -939,6 +970,9 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        if let Some(presents) = &self.shader_presents {
+            presents.stop();
+        }
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
@@ -1027,6 +1061,9 @@ pub(crate) struct MacWindow(
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
     Option<Rc<DisplayLinkFrames>>,
+    /// The window's presents of moving shaders, kept outside the lock for
+    /// the same reason; there with the view link.
+    Option<Rc<ShaderPresents>>,
 );
 
 impl MacWindow {
@@ -1055,7 +1092,7 @@ impl MacWindow {
     ) -> Result<Self> {
         let bounds = window_bounds.get_bounds();
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let mut renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -1171,6 +1208,7 @@ impl MacWindow {
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
             let mut view_link = None;
+            let mut shader_presents = None;
             let state = Rc::new_cyclic(|weak_state| {
                 let frames = is_macos_version_at_least(NSOperatingSystemVersion {
                     majorVersion: 14,
@@ -1200,7 +1238,31 @@ impl MacWindow {
                     Some(frames) => FrameSource::View(frames.clone()),
                     None => FrameSource::DisplayLink(None),
                 };
+                // With the view's link, a window's moving shaders are
+                // presented from the plans its frames leave, off the main
+                // thread.
+                let presents = frames.is_some().then(|| {
+                    renderer.set_keeps_present_plan(true);
+                    let presents = Rc::new(ShaderPresents::new(
+                        renderer
+                            .layer()
+                            .expect("a window renderer's layer")
+                            .retain(),
+                        native_view.cast(),
+                        shader_presents_need_frame,
+                    ));
+                    let native_view = native_view_ptr.cast::<NSView>();
+                    presents.attach(|target, selector| {
+                        // `native_view` is a live `GPUIView`, and the link
+                        // supplies a target implementing `selector`.
+                        native_view
+                            .as_ref()
+                            .displayLinkWithTarget_selector(target, selector)
+                    });
+                    presents
+                });
                 view_link = frames;
+                shader_presents = presents.clone();
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
@@ -1211,6 +1273,7 @@ impl MacWindow {
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
+                    shader_presents: presents,
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
@@ -1257,7 +1320,7 @@ impl MacWindow {
                     native_views: native_views::NativeViews::default(),
                 })
             });
-            let mut window = Self(state, marker, view_link);
+            let mut window = Self(state, marker, view_link, shader_presents);
 
             (*native_window)
                 .class()
@@ -1517,6 +1580,9 @@ impl Drop for MacWindow {
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
+        if let Some(presents) = this.shader_presents.take() {
+            presents.close();
+        }
         match &mut this.frame_source {
             FrameSource::View(link) => link.invalidate(),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
@@ -1547,6 +1613,31 @@ impl Drop for MacWindow {
 /// This should be used when spawning foreground tasks interacting with the
 /// window, as some messages will end hard faulting if dispatched to no longer
 /// valid window handles.
+/// Whether a change the app made to a text input leaves an input method's
+/// composition standing somewhere it no longer belongs.
+fn discards_marked_text(change: gpui::TextInputStateChange) -> bool {
+    matches!(
+        change,
+        gpui::TextInputStateChange::ContentChanged | gpui::TextInputStateChange::SelectionChanged
+    )
+}
+
+/// Tells `view`'s input context to discard the input method's composition,
+/// as an NSTextView does when its text or selection is changed under it.
+///
+/// # Safety
+///
+/// `view` is an NSView (or answers `inputContext` as one does).
+unsafe fn discard_marked_text(view: *mut AnyObject) {
+    unsafe {
+        let input_context: *mut AnyObject = msg_send![view, inputContext];
+        if input_context.is_null() {
+            return;
+        }
+        let _: () = msg_send![input_context, discardMarkedText];
+    }
+}
+
 fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     if !closed.load(Ordering::Acquire) {
         f();
@@ -2365,7 +2456,16 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        match &self.3 {
+            // The plan is replaced under its lock, so the present thread
+            // never presents an older frame after this one.
+            Some(presents) => {
+                let mut plan = presents.hold();
+                this.renderer.draw(scene);
+                *plan = this.renderer.present_plan();
+            }
+            None => this.renderer.draw(scene),
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -2402,6 +2502,9 @@ impl PlatformWindow for MacWindow {
     // GPUI calls this without waking the frame waker when a window only needs
     // a present, so a paused view link must resume here too.
     fn schedule_frame(&self) {
+        if let Some(presents) = &self.3 {
+            presents.wake();
+        }
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
@@ -2409,11 +2512,33 @@ impl PlatformWindow for MacWindow {
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let view_link = Rc::downgrade(self.2.as_ref()?);
+        let presents = self.3.as_ref().map(Rc::downgrade);
         Some(Rc::new(move || {
+            if let Some(presents) = presents.as_ref().and_then(|presents| presents.upgrade()) {
+                presents.wake();
+            }
             if let Some(view_link) = view_link.upgrade() {
                 view_link.wake();
             }
         }))
+    }
+
+    fn presents_shaders(&self) -> bool {
+        self.3.is_some()
+    }
+
+    fn set_frame_cadence(&self, cadence: gpui::FrameCadence) {
+        if let Some(presents) = &self.3 {
+            presents.set_cadence(cadence);
+        }
+    }
+
+    fn wake_for_present(&self) -> bool {
+        let Some(presents) = &self.3 else {
+            return false;
+        };
+        presents.wake_for_present();
+        true
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2422,6 +2547,25 @@ impl PlatformWindow for MacWindow {
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
         None
+    }
+
+    // The app changed the text or the selection itself, as a click elsewhere
+    // in a field does: an input method's composition no longer stands where
+    // it was, so AppKit is told to discard it.
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if !discards_marked_text(change) {
+            return;
+        }
+        // This window's own context: the current one is the key window's,
+        // which a field changed in a window behind it must not touch.
+        let this = self.0.lock();
+        let view = this.native_view;
+        let closed = this.closed.clone();
+        this.foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe { discard_marked_text(view.as_ptr()) })
+            })
+            .detach()
     }
 
     fn debug_state(&self) -> serde_json::Value {
@@ -2466,6 +2610,7 @@ impl PlatformWindow for MacWindow {
                     "attached": false,
                 }),
             },
+            "shader_presents": state.shader_presents.as_ref().map(|presents| presents.debug_state()),
             "renderer": {
                 "presents_with_transaction": state.renderer.presents_with_transaction(),
                 "layer": layer,
@@ -3466,9 +3611,20 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         if let FrameSource::View(frames) = &lock.frame_source {
             let frames = frames.clone();
             let native_view = lock.native_view.cast::<NSView>();
+            let presents = lock.shader_presents.clone();
             // AppKit may call back into the view while creating the link.
             drop(lock);
             rebuild_view_display_link(&frames, native_view);
+            if let Some(presents) = presents {
+                presents.rebuild(|target, selector| {
+                    // As for the view's link.
+                    unsafe {
+                        native_view
+                            .as_ref()
+                            .displayLinkWithTarget_selector(target, selector)
+                    }
+                });
+            }
             lock = window_state.lock();
         }
         lock.move_traffic_light();
@@ -3871,11 +4027,15 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     let frames = frames.clone();
+    let presents = lock.shader_presents.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
     drop(lock);
     frames.begin_frame();
+    if let Some(presents) = &presents {
+        presents.begin_frame();
+    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
@@ -3884,6 +4044,25 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
+}
+
+/// The main queue's side of a window's shader presents: a tick the present
+/// plan could not show asks the view's link for a frame.
+extern "C" fn shader_presents_need_frame(view: *mut c_void) {
+    // SAFETY: the context is the window's view, and the source is cancelled
+    // before the window closes.
+    let window_state = unsafe { get_window_state(&*view.cast::<AnyObject>()) };
+    let lock = window_state.lock();
+    let FrameSource::View(frames) = &lock.frame_source else {
+        return;
+    };
+    let frames = frames.clone();
+    let presents = lock.shader_presents.clone();
+    drop(lock);
+    if let Some(presents) = presents {
+        presents.wake();
+    }
+    frames.wake();
 }
 
 /// Draws immediately after a key press instead of waiting up to a full refresh
@@ -4580,6 +4759,131 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static DISCARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn test_context_discard(_: &AnyObject, _: Sel) {
+        DISCARDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    extern "C" fn test_view_input_context(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        unsafe {
+            *this
+                .class()
+                .instance_variable(c"testInputContext")
+                .expect("test input context ivar")
+                .load::<*mut AnyObject>(this)
+        }
+    }
+
+    #[test]
+    fn an_app_change_to_a_field_discards_the_composition() {
+        use gpui::TextInputStateChange::*;
+        assert!(discards_marked_text(ContentChanged));
+        assert!(discards_marked_text(SelectionChanged));
+        assert!(!discards_marked_text(FocusGained));
+        assert!(!discards_marked_text(FocusLost));
+
+        autoreleasepool(|_| unsafe {
+            let mut context = ClassBuilder::new(c"GPUIImeTestContext", class!(NSObject))
+                .expect("test context class");
+            context.add_method(
+                sel!(discardMarkedText),
+                test_context_discard as extern "C" fn(_, Sel),
+            );
+            let context: Retained<AnyObject> = msg_send![context.register(), new];
+
+            let mut view =
+                ClassBuilder::new(c"GPUIImeTestView", class!(NSObject)).expect("test view class");
+            view.add_ivar::<*mut AnyObject>(c"testInputContext");
+            view.add_method(
+                sel!(inputContext),
+                test_view_input_context as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            let view: Retained<AnyObject> = msg_send![view.register(), new];
+            let slot = view
+                .class()
+                .instance_variable(c"testInputContext")
+                .expect("test input context ivar")
+                .load_ptr::<*mut AnyObject>(&view);
+
+            let before = DISCARDS.load(std::sync::atomic::Ordering::SeqCst);
+            slot.write(ptr::null_mut());
+            discard_marked_text(Retained::as_ptr(&view).cast_mut());
+            assert_eq!(DISCARDS.load(std::sync::atomic::Ordering::SeqCst), before);
+
+            slot.write(Retained::as_ptr(&context).cast_mut());
+            discard_marked_text(Retained::as_ptr(&view).cast_mut());
+            assert_eq!(
+                DISCARDS.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1
+            );
+        });
+    }
+
+    extern "C" fn test_view_hit_test(this: &AnyObject, _: Sel, _: NSPoint) -> *mut AnyObject {
+        // The view answers with itself: the forwarder must return it.
+        this as *const AnyObject as *mut AnyObject
+    }
+
+    extern "C" fn test_window_content_view(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        unsafe {
+            *this
+                .class()
+                .instance_variable(c"testContentView")
+                .expect("test content view ivar")
+                .load::<*mut AnyObject>(this)
+        }
+    }
+
+    #[test]
+    fn window_hit_test_is_passed_to_the_content_view() {
+        unsafe {
+            for class in [WINDOW_CLASS, PANEL_CLASS] {
+                let responds: bool = msg_send![
+                    &*class,
+                    instancesRespondToSelector: sel!(accessibilityHitTest:)
+                ];
+                assert!(responds);
+            }
+        }
+        autoreleasepool(|_| unsafe {
+            let mut view = ClassBuilder::new(c"GPUIHitTestTestView", class!(NSObject))
+                .expect("test view class");
+            view.add_method(
+                sel!(accessibilityHitTest:),
+                test_view_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+            );
+            let view: Retained<AnyObject> = msg_send![view.register(), new];
+
+            let mut window = ClassBuilder::new(c"GPUIHitTestTestWindow", class!(NSObject))
+                .expect("test window class");
+            window.add_ivar::<*mut AnyObject>(c"testContentView");
+            window.add_method(
+                sel!(contentView),
+                test_window_content_view as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            let window: Retained<AnyObject> = msg_send![window.register(), new];
+            let content_view = window
+                .class()
+                .instance_variable(c"testContentView")
+                .expect("test content view ivar")
+                .load_ptr::<*mut AnyObject>(&window);
+
+            let point = NSPoint::new(10., 10.);
+            content_view.write(ptr::null_mut());
+            assert!(
+                window_accessibility_hit_test(&window, sel!(accessibilityHitTest:), point)
+                    .is_null()
+            );
+
+            content_view.write(Retained::as_ptr(&view).cast_mut());
+            assert_eq!(
+                window_accessibility_hit_test(&window, sel!(accessibilityHitTest:), point),
+                Retained::as_ptr(&view).cast_mut()
+            );
+        });
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {

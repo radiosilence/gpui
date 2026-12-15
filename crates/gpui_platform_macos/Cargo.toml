@@ -1,5 +1,5 @@
 [package]
-name = "gpui_platform_macos"
+name = "gpui-koan-macos"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -12,6 +12,7 @@ readme = "README.md"
 workspace = true
 
 [lib]
+name = "gpui_platform_macos"
 path = "src/gpui_platform_macos.rs"
 doctest = false
 
@@ -47,6 +48,7 @@ objc2-app-kit = { workspace = true, features = ["objc2-quartz-core", "objc2-unif
 objc2-core-graphics = { workspace = true, features = ["CGColor", "objc2"] }
 objc2-core-video = { workspace = true, features = ["CVHostTime"] }
 objc2-foundation.workspace = true
+objc2-quartz-core = { workspace = true, features = ["CABase", "CADisplayLink", "CAMetalLayer"] }
 objc2-uniform-type-identifiers.workspace = true
 objc2-user-notifications.workspace = true
 parking_lot.workspace = true

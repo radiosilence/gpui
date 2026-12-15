@@ -1,5 +1,5 @@
 [package]
-name = "gpui-macros"
+name = "gpui-koan-macros"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 inspector = []
 
 [lib]
+name = "gpui_macros"
 path = "src/gpui_macros.rs"
 proc-macro = true
 doctest = true

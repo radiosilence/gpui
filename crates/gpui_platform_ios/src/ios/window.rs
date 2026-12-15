@@ -14,20 +14,22 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    DispatchEventResult, DisplayId, Edges, FrameCadence, GpuSpecs, KeyDownEvent, KeyUpEvent,
+    Keystroke, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
+    WindowParams, WindowVisibility, px, size,
 };
 use gpui_platform_apple::{
+    display_link::paces_presents,
     main_thread_marker,
     metal_renderer::{Context as MetalContext, MetalRenderer},
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -36,7 +38,8 @@ use objc2_foundation::{
 use objc2_quartz_core::CAMetalLayer;
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIStatusBarStyle,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIResponder, UIStatusBarStyle,
 };
 use objc2_ui_kit::{
     UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
@@ -53,6 +56,7 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::Arc,
+    time::Instant,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -105,8 +109,152 @@ define_class!(
             }
             self.ivars().with_window(IosWindowState::handle_layout_change);
         }
+
+        // The controller takes a hardware keyboard's presses when no text
+        // field holds the keyboard, and those a focused field passes on.
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(viewDidAppear:))]
+        fn view_did_appear(&self, animated: bool) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidAppear: animated];
+            }
+            let editing = self
+                .ivars()
+                .with_window(IosWindowState::text_input_is_first_responder)
+                .unwrap_or(false);
+            if !editing {
+                self.becomeFirstResponder();
+            }
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let main_thread = self.mtm();
+            let mut unhandled = Vec::new();
+            for press in presses {
+                let keystroke = press.key(main_thread).and_then(|key| {
+                    keystroke(
+                        key.keyCode(),
+                        &key.characters().to_string(),
+                        &key.charactersIgnoringModifiers().to_string(),
+                        key.modifierFlags(),
+                    )
+                });
+                let handled = keystroke.is_some_and(|keystroke| {
+                    let handled = self
+                        .ivars()
+                        .with_window(|window| window.key_down(keystroke.clone()))
+                        .unwrap_or(false);
+                    if handled {
+                        HELD.with_borrow_mut(|held| held.push((press.clone(), keystroke)));
+                    }
+                    handled
+                });
+                if !handled {
+                    unhandled.push(press.clone());
+                }
+            }
+            if !unhandled.is_empty() {
+                let unhandled = NSSet::from_retained_slice(&unhandled);
+                unsafe {
+                    let _: () = msg_send![super(self), pressesBegan: &*unhandled, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(pressesChanged:withEvent:))]
+        fn presses_changed(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let unhandled = not_held(presses, false, |_| {});
+            if !unhandled.is_empty() {
+                let unhandled = NSSet::from_retained_slice(&unhandled);
+                unsafe {
+                    let _: () =
+                        msg_send![super(self), pressesChanged: &*unhandled, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let unhandled = not_held(presses, true, |keystroke| {
+                self.ivars().with_window(|window| window.key_up(keystroke));
+            });
+            if !unhandled.is_empty() {
+                let unhandled = NSSet::from_retained_slice(&unhandled);
+                unsafe {
+                    let _: () = msg_send![super(self), pressesEnded: &*unhandled, withEvent: event];
+                }
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            let unhandled = not_held(presses, true, |keystroke| {
+                self.ivars().with_window(|window| window.key_up(keystroke));
+            });
+            if !unhandled.is_empty() {
+                let unhandled = NSSet::from_retained_slice(&unhandled);
+                unsafe {
+                    let _: () =
+                        msg_send![super(self), pressesCancelled: &*unhandled, withEvent: event];
+                }
+            }
+        }
     }
 );
+
+thread_local! {
+    /// Presses GPUI handled, with the keystroke each was, until released:
+    /// UIKit is told of a press's later phases only when it was told of its
+    /// beginning.
+    static HELD: std::cell::RefCell<Vec<(Retained<UIPress>, Keystroke)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The presses GPUI did not handle when they began. Those it did are released
+/// through `release` when `ending`, and forgotten.
+fn not_held(
+    presses: &NSSet<UIPress>,
+    ending: bool,
+    mut release: impl FnMut(Keystroke),
+) -> Vec<Retained<UIPress>> {
+    let mut unhandled = Vec::new();
+    for press in presses {
+        let held = HELD.with_borrow_mut(|held| {
+            let index = held
+                .iter()
+                .position(|(held, _)| Retained::as_ptr(held) == &*press as *const UIPress)?;
+            Some(if ending {
+                Some(held.remove(index).1)
+            } else {
+                None
+            })
+        });
+        match held {
+            Some(Some(keystroke)) => release(keystroke),
+            Some(None) => {}
+            None => unhandled.push(press.clone()),
+        }
+    }
+    unhandled
+}
+
+/// Hands the hardware keyboard back to the window's view controller once a
+/// text field GPUI no longer focuses has given it up.
+pub(super) fn reclaim_hardware_keys(from: &UIResponder) {
+    let mut responder = from.nextResponder();
+    while let Some(next) = responder {
+        if next.isKindOfClass(ViewController::class()) {
+            next.becomeFirstResponder();
+            return;
+        }
+        responder = next.nextResponder();
+    }
+}
 
 impl ViewController {
     fn new(main_thread: MainThreadMarker) -> Retained<Self> {
@@ -257,6 +405,12 @@ pub(crate) struct IosWindowState {
     input_handler: CallbackSlot<PlatformInputHandler>,
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     force_next_frame: Cell<bool>,
+    /// Whether GPUI is making this window's frame: a wake from within it
+    /// keeps the frames coming, at the cadence the frame then reports.
+    in_frame: Cell<bool>,
+    /// How often GPUI wants this window's frames, as its last frame said,
+    /// or every refresh once it asked for a frame from outside one.
+    frame_cadence: Cell<FrameCadence>,
     /// Callback for input events
     input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     /// Callback for active status changes
@@ -280,6 +434,8 @@ pub(crate) struct IosWindowState {
     /// Callback for appearance changes
     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
     insets_changed_callback: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
+    /// The insets GPUI was last told of.
+    notified_insets: RefCell<Option<WindowInsets>>,
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
@@ -396,6 +552,10 @@ impl IosWindow {
                 UIRectEdge::Left
             },
         );
+        // GPUI recognizes the touches itself: a release held back while
+        // this recognizer decides would read as the finger having stopped,
+        // and a fling would not coast.
+        back_recognizer.setDelaysTouchesEnded(false);
         back_recognizer.setDelegate(Some(ProtocolObject::from_ref(&*view)));
         view.addGestureRecognizer(&back_recognizer);
 
@@ -429,6 +589,8 @@ impl IosWindow {
             input_handler: CallbackSlot::default(),
             request_frame_callback: CallbackSlot::default(),
             force_next_frame: Cell::new(true),
+            in_frame: Cell::new(false),
+            frame_cadence: Cell::new(FrameCadence::EveryRefresh),
             input_callback: CallbackSlot::default(),
             active_status_callback: CallbackSlot::default(),
             visibility: Cell::new(WindowVisibility::Visible),
@@ -441,6 +603,7 @@ impl IosWindow {
             close_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             insets_changed_callback: CallbackSlot::default(),
+            notified_insets: RefCell::new(None),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
             keyboard_height: Cell::new(0.),
@@ -524,10 +687,20 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
-        // Only the newest sample is delivered; UIKit's coalesced samples are
-        // not replayed.
+    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
         let id = touch_id(touch);
+        // UIKit delivers moves once per frame, but the hardware samples the
+        // touch more often than that; each sample carries its own timestamp,
+        // so delivering them all gives pans and fling velocity the full path.
+        if touch_phase(touch) == TouchPhase::Moved
+            && let Some(coalesced) = event.and_then(|event| event.coalescedTouchesForTouch(touch))
+            && !coalesced.is_empty()
+        {
+            for sample in coalesced {
+                self.handle_touch_sample(&sample, id);
+            }
+            return;
+        }
         self.handle_touch_sample(touch, id);
     }
 
@@ -546,6 +719,56 @@ impl IosWindowState {
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
+    }
+
+    /// Delivers a key press as GPUI's bindings see a key, and returns
+    /// whether a listener handled it.
+    pub(crate) fn key_down(&self, keystroke: Keystroke) -> bool {
+        self.modifiers.set(keystroke.modifiers);
+        let down = KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: false,
+        };
+        self.input_callback
+            .with(|callback| callback(PlatformInput::KeyDown(down)))
+            .is_some_and(|result| !result.propagate || result.default_prevented)
+    }
+
+    /// Delivers a key's release.
+    pub(crate) fn key_up(&self, keystroke: Keystroke) {
+        self.input_callback
+            .with(|callback| callback(PlatformInput::KeyUp(KeyUpEvent { keystroke })));
+    }
+
+    /// Delivers Return, with the modifiers a hardware keyboard last held, as
+    /// a press and release of enter, and returns whether it was handled.
+    pub(crate) fn dispatch_enter(&self) -> bool {
+        let enter = Keystroke {
+            modifiers: self.modifiers.get(),
+            key: "enter".into(),
+            key_char: None,
+        };
+        let handled = self.key_down(enter.clone());
+        self.key_up(enter);
+        handled
+    }
+
+    /// Notes the modifiers a hardware keyboard holds, from presses a text
+    /// field receives, for what UIKit delivers as text (Return).
+    pub(crate) fn note_press_modifiers(&self, presses: &NSSet<UIPress>) {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        for press in presses {
+            if let Some(key) = press.key(main_thread) {
+                self.modifiers.set(modifiers(key.modifierFlags()));
+            }
+        }
+    }
+
+    pub(crate) fn text_input_is_first_responder(&self) -> bool {
+        self.text_input_view.isFirstResponder()
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
@@ -637,14 +860,57 @@ impl IosWindowState {
         }
     }
 
-    pub(super) fn request_frame(&self) {
+    /// Asks for the frame the display link will show at `present_at`.
+    pub(super) fn request_frame(&self, present_at: Option<Instant>) {
+        // Until the frame says otherwise, the window wants no more frames.
+        self.frame_cadence.set(FrameCadence::Idle);
         self.request_frame_callback.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
+            self.in_frame.set(true);
             callback(RequestFrameOptions {
                 force_render,
+                present_at,
                 ..Default::default()
             });
+            self.in_frame.set(false);
         });
+    }
+
+    /// Asks the display link for this window's next frame. A wake from
+    /// outside the window's frame is demand its cadence did not foresee,
+    /// which the link serves at every refresh until the window's next
+    /// frame paces it again.
+    pub(super) fn wake_frames(&self) {
+        if !self.in_frame.get() {
+            self.frame_cadence.set(FrameCadence::EveryRefresh);
+        }
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.wake_display_link();
+        }
+    }
+
+    /// Asks the display link for a present with no frame drawn, which the
+    /// window's paced cadence may serve: the link keeps a quick enough pace,
+    /// and runs at every refresh again from a slow one or from rest.
+    pub(super) fn wake_for_present(&self) {
+        if !self.in_frame.get() && !paces_presents(self.frame_cadence.get()) {
+            self.frame_cadence.set(FrameCadence::EveryRefresh);
+        }
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.wake_display_link();
+        }
+    }
+
+    /// Draws the next frame whole, whatever GPUI thinks changed: after the
+    /// scene was in the background, what the window showed may be gone.
+    pub(super) fn force_frame(&self) {
+        self.force_next_frame.set(true);
+        self.frame_cadence.set(FrameCadence::EveryRefresh);
+    }
+
+    /// How often GPUI wants this window's frames.
+    pub(super) fn frame_cadence(&self) -> FrameCadence {
+        self.frame_cadence.get()
     }
 
     /// Query the safe area insets from the UIView.
@@ -653,7 +919,24 @@ impl IosWindowState {
     /// These represent the areas occupied by system UI (status bar,
     /// home indicator, camera notch) that content should avoid.
     fn safe_area_insets(&self) -> (f32, f32, f32, f32) {
-        let insets = self.view.safeAreaInsets();
+        // A window on iPadOS 26 carries its controls in the leading top
+        // corner, which the plain safe area leaves out; asked with vertical
+        // corner adaptation, the top edge stands clear of them.
+        let insets = if self
+            .view
+            .respondsToSelector(sel!(edgeInsetsForLayoutRegion:))
+        {
+            const VERTICAL: usize = 2;
+            unsafe {
+                let region: Retained<AnyObject> = msg_send![
+                    class!(UIViewLayoutRegion),
+                    safeAreaLayoutRegionWithCornerAdaptation: VERTICAL
+                ];
+                msg_send![&*self.view, edgeInsetsForLayoutRegion: &*region]
+            }
+        } else {
+            self.view.safeAreaInsets()
+        };
         (
             insets.top as f32,
             insets.bottom as f32,
@@ -692,9 +975,16 @@ impl IosWindowState {
         }
     }
 
+    /// Tells GPUI of the insets, which redraws the window whole, only when
+    /// they changed: UIKit lays the view out again far more often.
     fn notify_insets_changed(&self) {
+        let insets = self.current_insets();
+        if self.notified_insets.borrow().as_ref() == Some(&insets) {
+            return;
+        }
+        self.notified_insets.replace(Some(insets.clone()));
         self.insets_changed_callback
-            .with(|callback| callback(self.current_insets()));
+            .with(|callback| callback(insets));
     }
 
     fn notify_appearance_changed(&self) {
@@ -1010,6 +1300,40 @@ impl PlatformWindow for IosWindow {
 
     fn draw(&self, scene: &Scene) {
         self.renderer.lock().draw(scene);
+        self.text_input_view.follow_field();
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.note_present();
+        }
+    }
+
+    fn schedule_frame(&self) {
+        self.wake_frames();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let window = Rc::downgrade(&self.state);
+        Some(Rc::new(move || {
+            if let Some(window) = window.upgrade() {
+                window.wake_frames();
+            }
+        }))
+    }
+
+    fn set_frame_cadence(&self, cadence: FrameCadence) {
+        self.frame_cadence.set(cadence);
+    }
+
+    fn wake_for_present(&self) -> bool {
+        self.state.wake_for_present();
+        true
+    }
+
+    fn draws_text_selection(&self) -> bool {
+        self.text_input_view.draws_selection()
+    }
+
+    fn set_native_text_interaction(&self, on: bool) {
+        self.text_input_view.set_native(on);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

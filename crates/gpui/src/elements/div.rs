@@ -425,7 +425,9 @@ impl Interactivity {
     ) {
         self.back_gesture_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                // Under the gesture's start, not hovered: under touch only a
+                // held touch hovers, and a swipe is one that moved.
+                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     (listener)(event, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1439,6 +1441,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Announce changes to this element's subtree, politely or at once,
+    /// without moving focus.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
     /// Set the selected state for this element.
     fn aria_selected(mut self, selected: bool) -> Self {
         self.interactivity().aria.selected = Some(selected);
@@ -1821,6 +1830,29 @@ impl HoverListenerMode {
             Self::InputModalityIndependent => hitbox.id.is_hovered_ignoring_last_input(window),
         }
     }
+}
+
+fn start_drag(
+    listener: DragListener,
+    cursor_offset: Point<Pixels>,
+    cursor_style: Option<crate::CursorStyle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = (listener.render)(listener.value.as_ref(), cursor_offset, window, cx);
+    let external_payload_source = listener.external_payload.map(|external_payload| {
+        let value = listener.value.clone();
+        Box::new(move |window: &mut Window, cx: &mut App| {
+            external_payload(value.as_ref(), window, cx)
+        }) as ExternalDragPayloadSource
+    });
+    cx.active_drag = Some(AnyDrag {
+        view,
+        value: listener.value,
+        cursor_offset,
+        cursor_style,
+        external_payload_source,
+    });
 }
 
 pub(crate) struct DragListener {
@@ -2222,6 +2254,7 @@ pub(crate) struct AriaProperties {
     pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) live: Option<accesskit::Live>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -2698,7 +2731,9 @@ impl Interactivity {
                                         // sibling groups every container would then sort ahead of
                                         // every item, and `focus_next` from a container would jump
                                         // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
+                                        if let Some(focus_handle) = &self.tracked_focus_handle
+                                            && !window.is_inert()
+                                        {
                                             window.next_frame.tab_stops.insert(focus_handle);
                                         }
                                         if let Some(hitbox) = hitbox {
@@ -3041,7 +3076,9 @@ impl Interactivity {
 
         let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
 
-        let mut drag_listener = mem::take(&mut self.drag_listener);
+        let drag_listener = mem::take(&mut self.drag_listener);
+        let has_drag_listener = drag_listener.is_some();
+        let drag_listener = Rc::new(RefCell::new(drag_listener));
         let drop_listeners = mem::take(&mut self.drop_listeners);
         let click_listeners = mem::take(&mut self.click_listeners);
         let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
@@ -3081,10 +3118,7 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
-            if !click_listeners.is_empty()
-                || !aux_click_listeners.is_empty()
-                || drag_listener.is_some()
-            {
+            if !click_listeners.is_empty() || !aux_click_listeners.is_empty() || has_drag_listener {
                 let pending_mouse_down = element_state
                     .pending_mouse_down
                     .get_or_insert_with(Default::default)
@@ -3118,6 +3152,7 @@ impl Interactivity {
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
+                    let drag_listener = drag_listener.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             return;
@@ -3127,38 +3162,69 @@ impl Interactivity {
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
+                            && let Some(listener) = drag_listener.borrow_mut().take()
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
                             let cursor_offset = event.position - hitbox.origin;
-                            let drag = (listener.render)(
-                                listener.value.as_ref(),
-                                cursor_offset,
-                                window,
-                                cx,
-                            );
-                            let external_payload_source =
-                                listener.external_payload.map(|external_payload| {
-                                    let value = listener.value.clone();
-                                    Box::new(move |window: &mut Window, cx: &mut App| {
-                                        external_payload(value.as_ref(), window, cx)
-                                    })
-                                        as ExternalDragPayloadSource
-                                });
-                            cx.active_drag = Some(AnyDrag {
-                                view: drag,
-                                value: listener.value,
-                                cursor_offset,
-                                cursor_style: drag_cursor_style,
-                                external_payload_source,
-                            });
+                            start_drag(listener, cursor_offset, drag_cursor_style, window, cx);
                             pending_mouse_down.take();
                             window.refresh();
                             cx.stop_propagation();
                         }
                     }
                 });
+
+                if has_drag_listener {
+                    let pending_lift = element_state
+                        .pending_lift
+                        .get_or_insert_with(Default::default)
+                        .clone();
+                    window.on_mouse_event({
+                        let hitbox = hitbox.clone();
+                        move |event: &LongPressEvent, phase, window, cx| match (phase, event.phase)
+                        {
+                            // Seen on the way down, before a listener above (a tooltip)
+                            // can claim the press and stop it: the drag can still lift.
+                            (DispatchPhase::Capture, TouchPhase::Started) => {
+                                let over = hitbox.is_hovered(window) && !cx.has_active_drag();
+                                pending_lift.set(over.then_some(event.position));
+                            }
+                            (DispatchPhase::Capture, TouchPhase::Ended | TouchPhase::Cancelled) => {
+                                pending_lift.set(None);
+                            }
+                            // Claimed if nothing above claimed it, so the held touch moves
+                            // as a long press rather than becoming a scroll.
+                            (DispatchPhase::Bubble, TouchPhase::Started) => {
+                                if pending_lift.get().is_some() && !window.default_prevented() {
+                                    window.prevent_default();
+                                }
+                            }
+                            (DispatchPhase::Bubble, TouchPhase::Moved) => {
+                                if let Some(held) = pending_lift.get()
+                                    && !cx.has_active_drag()
+                                    && (event.position - held).magnitude()
+                                        > f64::from(window.touch_slop())
+                                    && let Some(listener) = drag_listener.borrow_mut().take()
+                                {
+                                    pending_lift.set(None);
+                                    let cursor_offset = event.start_position - hitbox.origin;
+                                    start_drag(
+                                        listener,
+                                        cursor_offset,
+                                        drag_cursor_style,
+                                        window,
+                                        cx,
+                                    );
+                                    window.touch_lifted_drag = true;
+                                    window.refresh();
+                                    cx.stop_propagation();
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
 
                 if is_focused {
                     // Record the focus generation at which an enter/space key
@@ -3504,13 +3570,14 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    // A wheel's one axis scrolls a container that scrolls only
+                    // the other; a finger moves in the plane, and its other
+                    // axis is the container around's to take.
+                    let touch = event.source == crate::ScrollSource::Touch;
+                    let cross_axis = !restrict_scroll_to_axis && !touch;
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
-                        {
-                            delta.y
-                        }
+                        Overflow::Scroll if cross_axis && overflow.y != Overflow::Scroll => delta.y,
                         Overflow::Visible
                         | Overflow::Clip
                         | Overflow::Hidden
@@ -3518,11 +3585,7 @@ impl Interactivity {
                     };
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
+                        Overflow::Scroll if cross_axis && overflow.x != Overflow::Scroll => delta.x,
                         Overflow::Visible
                         | Overflow::Clip
                         | Overflow::Hidden
@@ -3543,6 +3606,13 @@ impl Interactivity {
                     if !delta_x.is_zero() {
                         scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                    }
+                    // A finger's pan moves the innermost container under it
+                    // that can still move that way, and only that one; one
+                    // already at its end leaves the pan to the container
+                    // around it.
+                    if touch && *scroll_offset != old_scroll_offset {
+                        cx.stop_propagation();
                     }
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
@@ -3718,6 +3788,9 @@ impl Interactivity {
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
         }
@@ -3781,6 +3854,9 @@ pub struct InteractiveElementState {
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
+    /// Where a long press that may lift this element's drag started, while
+    /// it is held and has not moved far enough to lift it.
+    pending_lift: Option<Rc<Cell<Option<Point<Pixels>>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
     /// recording that we are waiting for the matching keyup to fire a keyboard
@@ -3943,6 +4019,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
                         window,
                         cx,
                     ) {
+                        // As for a hover, the element's own view draws again,
+                        // in case it is cached.
+                        cx.notify(current_view);
                         long_press_tooltip_active.set(true);
                         window.prevent_default();
                         cx.stop_propagation();
@@ -4081,6 +4160,11 @@ fn handle_tooltip_mouse_move(
                             window,
                             cx,
                         );
+                        // A refresh replays a cached view's last prepaint,
+                        // made before the tooltip was active, so the tooltip
+                        // of an element in a cached view never showed: its
+                        // own view draws again and asks for it.
+                        cx.notify(current_view);
                     })
                     .ok();
                 }
@@ -6011,6 +6095,61 @@ mod tests {
         assert_eq!(*mouse_down_out_count.borrow(), 0);
     }
 
+    static TOOLTIPS_DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct Tip;
+
+    impl Render for Tip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            TOOLTIPS_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            div().size(crate::px(20.))
+        }
+    }
+
+    struct TipPage;
+
+    impl Render for TipPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("tip")
+                    .size(crate::px(50.))
+                    .tooltip(|_, cx| cx.new(|_| Tip).into()),
+            )
+        }
+    }
+
+    struct TipRoot(crate::Entity<TipPage>);
+
+    impl Render for TipRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_tooltip_of_an_element_in_a_cached_view_shows(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| TipRoot(cx.new(|_| TipPage)));
+        cx.run_until_parked();
+        let before = TOOLTIPS_DRAWN.load(std::sync::atomic::Ordering::Relaxed);
+        cx.simulate_mouse_move(
+            crate::point(crate::px(10.), crate::px(10.)),
+            None,
+            crate::Modifiers::none(),
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(
+            TOOLTIPS_DRAWN.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "no tooltip over an element in a cached view"
+        );
+    }
+
     #[test]
     fn test_accessibility_id_builder_writes_author_id() {
         let mut element = div()
@@ -6021,6 +6160,24 @@ mod tests {
         element.interactivity().write_a11y_info(&mut node);
 
         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
+    }
+
+    #[test]
+    fn test_write_a11y_info_disabled_and_live() {
+        let mut element = div()
+            .id("status")
+            .aria_disabled(true)
+            .aria_live(accesskit::Live::Polite);
+        let mut node = accesskit::Node::new(accesskit::Role::Status);
+        element.interactivity().write_a11y_info(&mut node);
+        assert!(node.is_disabled());
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+
+        let mut element = div().id("button");
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        element.interactivity().write_a11y_info(&mut node);
+        assert!(!node.is_disabled());
+        assert_eq!(node.live(), None);
     }
 
     #[test]
@@ -6896,6 +7053,65 @@ mod tests {
         assert_eq!(element_width.get(), px(20.), "active style while pressed");
         release(cx, point(px(5.), px(5.)));
         assert_eq!(element_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn test_a_wheel_past_either_end_leaves_the_offset_within_the_content(cx: &mut TestAppContext) {
+        struct Column {
+            scroll_handle: ScrollHandle,
+            content: Pixels,
+            /// The offset each render saw.
+            seen: Rc<RefCell<Vec<Pixels>>>,
+        }
+
+        impl Render for Column {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.seen.borrow_mut().push(self.scroll_handle.offset().y);
+                div().size_full().child(
+                    div()
+                        .id("column")
+                        .h(px(100.))
+                        .w(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .child(div().w_full().flex_none().h(self.content)),
+                )
+            }
+        }
+
+        for (content, max) in [(px(300.), px(200.)), (px(50.), px(0.))] {
+            let scroll_handle = ScrollHandle::new();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (_, cx) = cx.add_window_view({
+                let scroll_handle = scroll_handle.clone();
+                let seen = seen.clone();
+                move |_, _| Column {
+                    scroll_handle,
+                    content,
+                    seen,
+                }
+            });
+            cx.run_until_parked();
+            for lines in [-3., -40., 3., 40.] {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(50.), px(50.)),
+                    delta: ScrollDelta::Lines(point(0., lines)),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            }
+            for offset in seen.borrow().iter() {
+                assert!(
+                    *offset <= px(0.) && *offset >= -max,
+                    "{content:?} of content rendered at {offset:?}"
+                );
+            }
+            assert_eq!(scroll_handle.offset().y, px(0.), "{content:?} of content");
+        }
     }
 
     struct ContentSizedGrid;

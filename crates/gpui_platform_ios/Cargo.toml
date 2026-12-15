@@ -1,5 +1,5 @@
 [package]
-name = "gpui_platform_ios"
+name = "gpui-koan-ios"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -12,6 +12,7 @@ readme = "README.md"
 workspace = true
 
 [lib]
+name = "gpui_platform_ios"
 path = "src/gpui_platform_ios.rs"
 crate-type = ["staticlib", "rlib"]
 doctest = false
@@ -27,6 +28,11 @@ name = "text_input"
 path = "tests/text_input.rs"
 harness = false
 
+[[test]]
+name = "app_delegate"
+path = "tests/app_delegate.rs"
+harness = false
+
 [features]
 runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
 
@@ -37,6 +43,7 @@ objc2-ui-kit = { workspace = true, features = ["UIConversationContext"] }
 slotmap.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
+libc.workspace = true
 anyhow.workspace = true
 block2.workspace = true
 futures.workspace = true
@@ -45,8 +52,9 @@ gpui_platform_apple = { workspace = true, features = ["font-kit"] }
 log.workspace = true
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSThread", "NSOperation", "NSUserActivity", "block2"] }
-objc2-ui-kit.workspace = true
-objc2-quartz-core = { workspace = true, features = ["CADisplayLink"] }
+objc2-ui-kit = { workspace = true, features = ["UIColor", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UIInteraction", "UINotificationFeedbackGenerator", "UISelectionFeedbackGenerator", "UITextInteraction", "objc2-uniform-type-identifiers"] }
+objc2-uniform-type-identifiers.workspace = true
+objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAFrameRateRange"] }
 objc2-core-foundation = { workspace = true, default-features = true }
 parking_lot.workspace = true
 raw-window-handle.workspace = true

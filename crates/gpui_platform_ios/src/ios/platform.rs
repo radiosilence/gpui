@@ -17,9 +17,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, FlingVelocityFit,
+    ForegroundExecutor, GestureTuning, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleDispatcher, keychain, main_thread_marker,
@@ -41,9 +42,30 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 pub struct IosPlatform(Rc<IosPlatformState>);
+
+/// Gesture feel for UIKit, whose touch delivery is not locked to the frames
+/// GPUI draws: pans are resampled to each frame, as Android's input system
+/// resamples them, a refresh interval and five milliseconds behind the frame's
+/// presentation, which is about as old as the newest touch sample is when the
+/// frame is made.
+struct IosGestures;
+
+impl PlatformGestures for IosGestures {
+    fn tuning(&self) -> GestureTuning {
+        let refresh_interval = IosDisplay::main()
+            .refresh_interval()
+            .unwrap_or(Duration::from_micros(16_667));
+        GestureTuning {
+            touch_resampling: Some(refresh_interval + Duration::from_millis(5)),
+            fling_velocity_fit: FlingVelocityFit::Linear,
+            ..GestureTuning::default()
+        }
+    }
+}
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
@@ -300,16 +322,9 @@ impl Platform for IosPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: File picker receiver was dropped");
-        }
-        rx
+        super::document_picker::prompt(options, self.presented_view_controller())
     }
 
     fn prompt_for_new_path(
@@ -385,6 +400,64 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
+    fn perform_haptic(&self, feedback: gpui::HapticFeedback) {
+        use objc2_ui_kit::{
+            UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UINotificationFeedbackGenerator,
+            UINotificationFeedbackType, UISelectionFeedbackGenerator,
+        };
+        /// One generator per kind, kept prepared after each use: an
+        /// unprepared generator can lag or miss while the Taptic Engine idles.
+        struct Haptics {
+            selection: Retained<UISelectionFeedbackGenerator>,
+            light: Retained<UIImpactFeedbackGenerator>,
+            medium: Retained<UIImpactFeedbackGenerator>,
+            notification: Retained<UINotificationFeedbackGenerator>,
+        }
+        thread_local! {
+            static HAPTICS: std::cell::OnceCell<Haptics> = const { std::cell::OnceCell::new() };
+        }
+        let Some(main_thread) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        // The view-less initializer: an app-level haptic has no view to tie
+        // the generator to.
+        #[allow(deprecated)]
+        let impact = |style| {
+            UIImpactFeedbackGenerator::initWithStyle(
+                UIImpactFeedbackGenerator::alloc(main_thread),
+                style,
+            )
+        };
+        HAPTICS.with(|haptics| {
+            let haptics = haptics.get_or_init(|| Haptics {
+                selection: UISelectionFeedbackGenerator::new(main_thread),
+                light: impact(UIImpactFeedbackStyle::Light),
+                medium: impact(UIImpactFeedbackStyle::Medium),
+                notification: UINotificationFeedbackGenerator::new(main_thread),
+            });
+            match feedback {
+                gpui::HapticFeedback::Selection => {
+                    haptics.selection.selectionChanged();
+                    haptics.selection.prepare();
+                }
+                gpui::HapticFeedback::Light => {
+                    haptics.light.impactOccurred();
+                    haptics.light.prepare();
+                }
+                gpui::HapticFeedback::Medium => {
+                    haptics.medium.impactOccurred();
+                    haptics.medium.prepare();
+                }
+                gpui::HapticFeedback::Success => {
+                    haptics
+                        .notification
+                        .notificationOccurred(UINotificationFeedbackType::Success);
+                    haptics.notification.prepare();
+                }
+            }
+        });
+    }
+
     fn write_to_clipboard(&self, item: ClipboardItem) {
         let pasteboard = UIPasteboard::generalPasteboard();
         if let Some(text) = item.text() {
@@ -445,6 +518,10 @@ impl Platform for IosPlatform {
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         let observer = process_info::observe_power_mode(&self.0.foreground_executor, callback);
         self.0.power_mode_observer.replace(Some(observer));
+    }
+
+    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
+        Some(Rc::new(IosGestures))
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
