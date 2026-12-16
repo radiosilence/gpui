@@ -1,5 +1,7 @@
 name: "koan: CI"
-# Tests koan's branch on every push and pull request to it. Upstream's own
+# Tests koan's branch on every push and pull request to it. A pull request
+# runs the Linux job alone: macOS runners are few, and the macOS and iOS
+# checks run on the push to koan that merges it. Upstream's own
 # workflows name the crates as upstream does, and `koan` renames them to
 # gpui-koan-*, so they are disabled on this fork.
 on:
@@ -39,7 +41,7 @@ jobs:
 
   apple:
     name: macOS and iOS
-    if: github.repository == 'radiosilence/gpui'
+    if: github.repository == 'radiosilence/gpui' && github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
