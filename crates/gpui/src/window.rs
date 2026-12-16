@@ -2566,6 +2566,9 @@ impl Window {
                 let present_at = request_frame_options
                     .present_at
                     .unwrap_or_else(Instant::now);
+                // A frame source that speeds up names a time before the one its
+                // last, slower frame was for: shaders' time holds there rather
+                // than running back.
                 handle
                     .update(&mut cx, |_, window, _| window.present_at.set(present_at))
                     .log_err();
@@ -10197,6 +10200,30 @@ mod tests {
                 assert!(window.present_time() >= before);
             })
             .unwrap();
+    }
+
+    /// A frame source that speeds up asks for a frame shown sooner than the
+    /// one it last asked for at its slower pace was said to be.
+    #[gpui::test]
+    fn test_present_time_never_runs_back_between_frames(cx: &mut TestAppContext) {
+        use gpui_scheduler::Instant;
+        use std::time::Duration;
+
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let mut request = |ahead| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                present_at: Some(Instant::now() + ahead),
+                ..Default::default()
+            });
+            window
+                .update(cx, |_, window, _| window.present_time())
+                .unwrap()
+        };
+        let paced = request(Duration::from_secs(60));
+        let woken = request(Duration::from_secs(20));
+        assert!(woken >= paced);
+        assert!(request(Duration::from_secs(90)) > paced);
     }
 
     #[cfg(feature = "profiler")]
