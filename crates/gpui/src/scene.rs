@@ -656,7 +656,9 @@ impl Scene {
     }
 
     /// Replays a layer without nested layers in one insertion when it is at
-    /// the top level, returning how many operations it consumed.
+    /// the top level and in no layer group, returning how many operations it
+    /// consumed. A group's content goes into the group's scene, which
+    /// inserting each primitive sees to.
     ///
     /// `operations` starts at the layer's `StartLayer`.
     fn try_replay_flat_layer(
@@ -664,7 +666,7 @@ impl Scene {
         operations: &[PaintOperation],
         prev_animations: &[SpriteAnimation],
     ) -> Option<usize> {
-        if !self.layer_stack.is_empty() {
+        if !self.layer_stack.is_empty() || !self.group_stack.is_empty() {
             return None;
         }
         let [PaintOperation::StartLayer(Some(layer_bounds)), body @ ..] = operations else {
@@ -2624,6 +2626,52 @@ mod layer_group_tests {
         assert_eq!(scene.shaders[0].group, Some(0));
         assert_eq!(scene.layer_groups[0].shaders[0].group, Some(1));
         assert_eq!(scene.layer_groups[1].quads.len(), 1);
+    }
+
+    /// A cached view painted in place and then replayed inside a group, as a
+    /// page starting to slide is: its layers go into the group with the rest
+    /// of it.
+    #[test]
+    fn a_layer_replayed_into_a_group_is_the_groups() {
+        let underline = |x| crate::Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(1.),
+            bounds: bounds(x, 60.0, 10.0, 10.0),
+            content_mask: ContentMask {
+                bounds: bounds(x, 60.0, 10.0, 10.0),
+            },
+            color: Default::default(),
+            thickness: ScaledPixels(1.),
+            wavy: false.into(),
+        };
+        // A view painted in place, a line of text in it being a layer.
+        let mut resting = Scene::default();
+        resting.insert_primitive(quad(bounds(110.0, 60.0, 20.0, 20.0)));
+        resting.push_layer();
+        resting.insert_primitive(underline(110.0));
+        resting.insert_primitive(underline(130.0));
+        resting.pop_layer();
+        let painted = 0..resting.len();
+        resting.finish();
+        assert_eq!(resting.underlines.len(), 2);
+
+        // The view is replayed from that frame inside a group that moves it.
+        let mut moving = Scene::default();
+        moving.push_group();
+        moving.replay(painted, &resting);
+        moving.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        let whole = 0..moving.len();
+        moving.finish();
+        assert!(moving.underlines.is_empty() && moving.quads.is_empty());
+        assert_eq!(moving.layer_groups[0].quads.len(), 1);
+        assert_eq!(moving.layer_groups[0].underlines.len(), 2);
+
+        // And the group replayed whole keeps it.
+        let mut again = Scene::default();
+        again.replay(whole, &moving);
+        again.finish();
+        assert!(again.underlines.is_empty());
+        assert_eq!(again.layer_groups[0].underlines.len(), 2);
     }
 
     /// A cached view's replay builds the same groups.
