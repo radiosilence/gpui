@@ -2566,8 +2566,15 @@ impl Window {
                 let present_at = request_frame_options
                     .present_at
                     .unwrap_or_else(Instant::now);
+                // A frame source that speeds up names a time before the one its
+                // last, slower frame was for: shaders' time holds there rather
+                // than running back.
                 handle
-                    .update(&mut cx, |_, window, _| window.present_at.set(present_at))
+                    .update(&mut cx, |_, window, _| {
+                        window
+                            .present_at
+                            .set(present_at.max(window.present_at.get()))
+                    })
                     .log_err();
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
@@ -6157,19 +6164,7 @@ impl Window {
         image: Arc<RenderImage>,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
-        let params = RenderImageParams {
-            image_id: image.id,
-            frame_index: 0,
-        };
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
-                Ok(Some((
-                    image.size(0),
-                    Cow::Borrowed(image.as_bytes(0).expect("an image has a first frame")),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let tile = self.image_tile(&image, 0)?;
         let shader = crate::PaintShader {
             order: 0,
             bounds: self.snap_bounds(bounds),
@@ -6714,39 +6709,7 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-        let frame_size = data.size(frame_index);
-        let tile_bytes = (frame_size.width.0.max(0) as usize)
-            .saturating_mul(frame_size.height.0.max(0) as usize)
-            .saturating_mul(4);
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
-
-        let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
-            self.sprite_atlas
-                .texture_bytes(tile.texture_id)
-                .max(tile_bytes)
-        } else {
-            tile_bytes
-        };
-
-        self.next_frame.painted_images.push(params);
-        self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+        let tile = self.image_tile(&data, frame_index)?;
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6830,6 +6793,46 @@ impl Window {
             content_mask,
             image_buffer,
         });
+    }
+
+    /// Where a frame of an image being painted sits in the sprite atlas,
+    /// placed there if it is not yet, and kept there while the frame being
+    /// painted is shown or replayed.
+    fn image_tile(&mut self, data: &Arc<RenderImage>, frame_index: usize) -> Result<AtlasTile> {
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        };
+        let frame_size = data.size(frame_index);
+        let tile_bytes = (frame_size.width.0.max(0) as usize)
+            .saturating_mul(frame_size.height.0.max(0) as usize)
+            .saturating_mul(4);
+
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(AtlasKey::from(params), &mut || {
+                Ok(Some((
+                    frame_size,
+                    Cow::Borrowed(
+                        data.as_bytes(frame_index)
+                            .expect("It's the caller's job to pass a valid frame index"),
+                    ),
+                )))
+            })?
+            .expect("Callback above only returns Some");
+
+        let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
+            self.sprite_atlas
+                .texture_bytes(tile.texture_id)
+                .max(tile_bytes)
+        } else {
+            tile_bytes
+        };
+
+        self.next_frame.painted_images.push(params);
+        self.image_atlas_cache
+            .record_painted(data, frame_index, tile.texture_id, frame_bytes);
+        Ok(tile)
     }
 
     /// Removes an image from the sprite atlas.
@@ -10197,6 +10200,30 @@ mod tests {
                 assert!(window.present_time() >= before);
             })
             .unwrap();
+    }
+
+    /// A frame source that speeds up asks for a frame shown sooner than the
+    /// one it last asked for at its slower pace was said to be.
+    #[gpui::test]
+    fn test_present_time_never_runs_back_between_frames(cx: &mut TestAppContext) {
+        use gpui_scheduler::Instant;
+        use std::time::Duration;
+
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let mut request = |ahead| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                present_at: Some(Instant::now() + ahead),
+                ..Default::default()
+            });
+            window
+                .update(cx, |_, window, _| window.present_time())
+                .unwrap()
+        };
+        let paced = request(Duration::from_secs(60));
+        let woken = request(Duration::from_secs(20));
+        assert!(woken >= paced);
+        assert!(request(Duration::from_secs(90)) > paced);
     }
 
     #[cfg(feature = "profiler")]
@@ -14439,6 +14466,60 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
+    }
+
+    /// A frame drawn once is presented again and again, and a cached view's
+    /// paint is replayed: what a shader samples in them stays in the atlas,
+    /// as a painted image does.
+    #[gpui::test]
+    fn test_dropping_an_image_a_shader_samples_waits_for_its_last_frame(cx: &mut TestAppContext) {
+        static PROGRAM: crate::ShaderProgram = crate::ShaderProgram {
+            name: "test",
+            msl: "",
+            wgsl: "",
+            prepare: None,
+        };
+        struct ShaderImageView(Option<Arc<RenderImage>>);
+        impl Render for ShaderImageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(64.))
+                    .when_some(self.0.clone(), |element, image| {
+                        element.child(
+                            crate::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    window
+                                        .paint_shader_image(
+                                            bounds,
+                                            &PROGRAM,
+                                            Default::default(),
+                                            image,
+                                        )
+                                        .unwrap();
+                                },
+                            )
+                            .size(px(64.)),
+                        )
+                    })
+            }
+        }
+
+        let image = make_test_render_image(1, 8, 8);
+        let image_id = image.id;
+        let (view, cx) = cx.add_window_view(|_, _| ShaderImageView(Some(image.clone())));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        cx.update(|_, cx| cx.drop_image(image.clone(), None));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        view.update(cx, |view, cx| {
+            view.0 = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
 
     #[gpui::test]
