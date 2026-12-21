@@ -979,7 +979,7 @@ impl MetalRenderer {
                         // is stored and loaded once for the batch.
                         command_encoder.endEncoding();
                         for (geometry, scratch) in batch.iter().zip(&self.blur_scratch) {
-                            blur_backdrop(&command_buffer, pipelines, scratch, texture, geometry)?;
+                            blur_backdrop(&command_buffer, &pipelines, scratch, texture, geometry)?;
                         }
                         command_encoder = new_command_encoder_for_texture(
                             &command_buffer,
@@ -1002,7 +1002,7 @@ impl MetalRenderer {
                             zfar: depth,
                         });
                         for (geometry, scratch) in batch.iter().zip(&self.blur_scratch) {
-                            compose_backdrop(&command_encoder, pipelines, scratch, geometry);
+                            compose_backdrop(&command_encoder, &pipelines, scratch, geometry);
                         }
                         set_globals(&command_encoder);
                     }
