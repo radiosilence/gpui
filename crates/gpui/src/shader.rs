@@ -40,8 +40,9 @@ pub const SHADER_UNIFORMS: usize = 80;
 /// tile, uv)` in MSL and `sample_image(tile, uv)` in WGSL read the quad's
 /// image at `uv`, 0 to 1 across it.
 ///
-/// A program is compiled the first time it is drawn and kept for as long as
-/// the renderer lives, by the address of its `static`.
+/// A program is compiled the first time it is drawn, unless it was handed to
+/// [`compile_shaders_ahead`], and kept for as long as the renderer lives, by
+/// the address of its `static`.
 pub struct ShaderProgram {
     /// What the compiled program is labelled with in a GPU debugger.
     pub name: &'static str,
@@ -66,6 +67,30 @@ impl std::fmt::Debug for ShaderProgram {
             .field("prepare", &self.prepare.is_some())
             .finish_non_exhaustive()
     }
+}
+
+static AHEAD: Mutex<Vec<&'static ShaderProgram>> = Mutex::new(Vec::new());
+
+/// Hands over programs to be compiled before a frame draws them, which
+/// otherwise waits for the compiler: a window opened from here on compiles
+/// them in the order given, on a thread of its own. A program drawn before its
+/// turn is compiled by the frame that draws it.
+///
+/// Metal does so; the other renderers compile each program as it is first
+/// drawn. Call it before opening a window, with the programs the app is sure
+/// to draw, soonest first.
+pub fn compile_shaders_ahead(programs: impl IntoIterator<Item = &'static ShaderProgram>) {
+    let mut ahead = AHEAD.lock();
+    for program in programs {
+        if !ahead.iter().any(|known| std::ptr::eq(*known, program)) {
+            ahead.push(program);
+        }
+    }
+}
+
+/// The programs handed to [`compile_shaders_ahead`], for a renderer to compile.
+pub fn shaders_ahead() -> Vec<&'static ShaderProgram> {
+    AHEAD.lock().clone()
 }
 
 static GPU_TIMING: AtomicBool = AtomicBool::new(false);
