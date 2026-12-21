@@ -43,7 +43,7 @@ use std::{
     mem::MaybeUninit,
     ops::Range,
     ptr, slice,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
     thread::JoinHandle,
 };
 
@@ -965,7 +965,7 @@ impl MetalRenderer {
                     }
                 }
                 PrimitiveBatch::BackdropBlurs(range) => {
-                    let Some(pipelines) = self.pipelines.blur() else {
+                    let Ok(pipelines) = self.pipelines.blur() else {
                         continue;
                     };
                     let geometries: Vec<BlurGeometry> = scene.backdrop_blurs[range]
@@ -1046,7 +1046,8 @@ impl MetalRenderer {
         if needed == (0, 0) {
             return;
         }
-        if self.pipelines.blur().is_none() {
+        if let Err(error) = self.pipelines.blur() {
+            log::error!("backdrop blur: {error:#}");
             return;
         }
         let (current_width, current_height) = self
@@ -1453,11 +1454,7 @@ impl MetalRenderer {
         keep: bool,
     ) -> Result<PresentPlan> {
         let plan = scene.shader_layers.as_deref().context("no shader layers")?;
-        let pipelines = self
-            .pipelines
-            .compose()
-            .cloned()
-            .context("missing compose pipelines")?;
+        let pipelines = self.pipelines.compose()?;
         let blank = self.blank_texture.clone().context("no blank texture")?;
         let mut groups = Vec::with_capacity(plan.groups.len());
         for (k, group) in plan.groups.iter().enumerate() {
@@ -1529,7 +1526,7 @@ impl MetalRenderer {
             unit_vertices: self.unit_vertices.clone(),
             depth,
             blur: (!self.blur_scratch.is_empty())
-                .then(|| self.pipelines.blur().cloned())
+                .then(|| self.pipelines.blur().ok())
                 .flatten()
                 .map(|pipelines| (pipelines, self.blur_scratch.clone())),
             first: self.shader_layers.layers.first().cloned().flatten(),
@@ -2222,16 +2219,24 @@ type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// The pipelines compiled from source while the app runs, each once for a
 /// device and shared by every window drawing with it.
 ///
-/// Each has a cell, filled by whichever thread comes to it first: the one
-/// compiling ahead, or one drawing a frame that needs it, which waits if it is
-/// being compiled. `None` is one that would not compile, which is not tried
-/// again.
+/// Each has a lock of its own, held while it is compiled by whichever thread
+/// comes to it first: the one compiling ahead, or one drawing a frame that
+/// needs it, which waits if it is being compiled.
 struct SourcePipelines {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     /// The shader programs' pipelines, by the program's address.
-    programs: Mutex<HashMap<usize, Arc<OnceLock<Option<Pipeline>>>>>,
-    compose: OnceLock<Option<ComposePipelines>>,
-    blur: OnceLock<Option<BlurPipelines>>,
+    programs: Mutex<HashMap<usize, Arc<Mutex<Program>>>>,
+    compose: Mutex<Option<ComposePipelines>>,
+    blur: Mutex<Option<BlurPipelines>>,
+}
+
+#[derive(Clone, Default)]
+enum Program {
+    #[default]
+    Uncompiled,
+    Compiled(Pipeline),
+    /// Would not compile when a frame drew it, and is not tried again.
+    Failed,
 }
 
 impl SourcePipelines {
@@ -2239,8 +2244,8 @@ impl SourcePipelines {
         Self {
             device: device.clone(),
             programs: Mutex::default(),
-            compose: OnceLock::new(),
-            blur: OnceLock::new(),
+            compose: Mutex::default(),
+            blur: Mutex::default(),
         }
     }
 
@@ -2264,7 +2269,8 @@ impl SourcePipelines {
 
     /// Compiles `programs` in order on a thread of its own, after what any
     /// frame with a shader is composed with, leaving out those compiled or
-    /// being compiled. The thread, if there was anything to compile.
+    /// being compiled. The thread, if there was anything to compile. What
+    /// fails here is left for the frame that draws it to try again.
     fn compile_ahead(
         self: &Arc<Self>,
         programs: Vec<&'static gpui::ShaderProgram>,
@@ -2290,82 +2296,105 @@ impl SourcePipelines {
         std::thread::Builder::new()
             .name("gpui-shaders".into())
             .spawn(move || {
+                let note = |what: &str, compiled: Result<()>| {
+                    if let Err(error) = compiled {
+                        log::warn!("{what} not compiled ahead: {error:#}");
+                    }
+                };
                 objc2::rc::autoreleasepool(|_| {
-                    pipelines.compose();
+                    note("composing", pipelines.compose().map(drop));
                 });
                 for program in programs {
                     objc2::rc::autoreleasepool(|_| {
-                        pipelines.program(program);
+                        let cell = pipelines.cell(program);
+                        let mut cell = cell.lock();
+                        if let Program::Uncompiled = *cell {
+                            let compiled = pipelines
+                                .compile(program)
+                                .map(|pipeline| *cell = Program::Compiled(pipeline));
+                            note(program.name, compiled);
+                        }
                     });
                 }
                 objc2::rc::autoreleasepool(|_| {
-                    pipelines.blur();
+                    note("backdrop blur", pipelines.blur().map(drop));
                 });
             })
             .inspect_err(|error| log::warn!("shaders compile as they are drawn: {error}"))
             .ok()
     }
 
-    /// A program's pipeline: the app's `shade` between a prelude declaring
-    /// the instance and a vertex and fragment function calling it.
-    fn program(&self, program: &'static gpui::ShaderProgram) -> Option<Pipeline> {
-        // Held only to find the cell, so that a program already compiled is
-        // drawn while another is being compiled.
-        let cell = self
-            .programs
+    /// Where a program's pipeline is kept. The map is held only to find it,
+    /// so that a program already compiled is drawn while another is being
+    /// compiled.
+    fn cell(&self, program: &'static gpui::ShaderProgram) -> Arc<Mutex<Program>> {
+        self.programs
             .lock()
             .entry(program_key(program))
             .or_default()
-            .clone();
-        cell.get_or_init(|| {
-            let source = format!("{SHADER_PRELUDE}\n{}\n{SHADER_MAIN}", program.msl);
-            let library = match self.device.newLibraryWithSource_options_error(
-                &NSString::from_str(&source),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            ) {
-                Ok(library) => library,
+            .clone()
+    }
+
+    /// The pipeline to draw a program with.
+    fn program(&self, program: &'static gpui::ShaderProgram) -> Option<Pipeline> {
+        let cell = self.cell(program);
+        let mut cell = cell.lock();
+        if let Program::Uncompiled = *cell {
+            *cell = match self.compile(program) {
+                Ok(pipeline) => Program::Compiled(pipeline),
                 Err(error) => {
-                    log::error!(
-                        "shader {} did not compile: {}",
-                        program.name,
-                        error.localizedDescription()
-                    );
-                    return None;
+                    log::error!("shader {}: {error:#}", program.name);
+                    Program::Failed
                 }
             };
-            build_pipeline_state(
-                &self.device,
-                &library,
-                program.name,
-                "shader_vertex",
-                "shader_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-                true,
+        }
+        match &*cell {
+            Program::Compiled(pipeline) => Some(pipeline.clone()),
+            Program::Uncompiled | Program::Failed => None,
+        }
+    }
+
+    /// Compiles the app's `shade` between a prelude declaring the instance
+    /// and a vertex and fragment function calling it.
+    fn compile(&self, program: &'static gpui::ShaderProgram) -> Result<Pipeline> {
+        let source = format!("{SHADER_PRELUDE}\n{}\n{SHADER_MAIN}", program.msl);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&source),
+                Some(&objc2_metal::MTLCompileOptions::new()),
             )
-            .inspect_err(|error| log::error!("shader {}: {error:#}", program.name))
-            .ok()
-        })
-        .clone()
+            .map_err(|error| {
+                anyhow::anyhow!("did not compile: {}", error.localizedDescription())
+            })?;
+        build_pipeline_state(
+            &self.device,
+            &library,
+            program.name,
+            "shader_vertex",
+            "shader_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )
     }
 
-    fn compose(&self) -> Option<&ComposePipelines> {
-        self.compose
-            .get_or_init(|| {
-                ComposePipelines::new(&self.device)
-                    .inspect_err(|error| log::error!("composing shaders: {error:#}"))
-                    .ok()
-            })
-            .as_ref()
+    /// What composes a frame's layers and shaders. A failure is not kept: the
+    /// next frame tries again, since without it no frame with a shader shows.
+    fn compose(&self) -> Result<ComposePipelines> {
+        let mut compose = self.compose.lock();
+        if let Some(pipelines) = &*compose {
+            return Ok(pipelines.clone());
+        }
+        Ok(compose.insert(ComposePipelines::new(&self.device)?).clone())
     }
 
-    fn blur(&self) -> Option<&BlurPipelines> {
-        self.blur
-            .get_or_init(|| {
-                BlurPipelines::new(&self.device)
-                    .inspect_err(|error| log::error!("backdrop blur: {error:#}"))
-                    .ok()
-            })
-            .as_ref()
+    /// What blurs a backdrop, tried again as `compose` is.
+    fn blur(&self) -> Result<BlurPipelines> {
+        let mut blur = self.blur.lock();
+        if let Some(pipelines) = &*blur {
+            return Ok(pipelines.clone());
+        }
+        Ok(blur.insert(BlurPipelines::new(&self.device)?).clone())
     }
 }
 
@@ -3858,31 +3887,30 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         };
         let device = MetalRenderer::create_device().unwrap();
         let pipelines = Arc::new(SourcePipelines::new(&device));
-        let compiled = |program| {
-            let cell = pipelines
-                .programs
-                .lock()
-                .get(&program_key(program))
-                .cloned();
-            cell.and_then(|cell| cell.get().cloned())
-        };
+        let kept = |program| pipelines.cell(program).lock().clone();
         assert!(pipelines.compile_ahead(Vec::new()).is_none());
-        assert!(pipelines.compose.get().is_none(), "nothing asked for");
+        assert!(pipelines.compose.lock().is_none(), "nothing asked for");
 
         pipelines
             .compile_ahead(vec![&BROKEN, &AHEAD])
             .expect("a thread")
             .join()
             .unwrap();
-        let ahead = compiled(&AHEAD).flatten().expect("compiled");
-        assert!(matches!(compiled(&BROKEN), Some(None)), "tried, and noted");
-        assert!(matches!(pipelines.compose.get(), Some(Some(_))));
-        assert!(matches!(pipelines.blur.get(), Some(Some(_))));
+        let Program::Compiled(ahead) = kept(&AHEAD) else {
+            panic!("not compiled");
+        };
+        assert!(pipelines.compose.lock().is_some());
+        assert!(pipelines.blur.lock().is_some());
         assert_eq!(
             pipelines.program(&AHEAD),
             Some(ahead),
             "drawn with that one"
         );
+
+        // A failure ahead of a frame is not the last word; one drawing it is.
+        assert!(matches!(kept(&BROKEN), Program::Uncompiled));
+        assert!(pipelines.program(&BROKEN).is_none());
+        assert!(matches!(kept(&BROKEN), Program::Failed));
         assert!(pipelines.compile_ahead(vec![&AHEAD]).is_none());
     }
 
@@ -3904,8 +3932,14 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         let renderer = || MetalRenderer::new_headless(Arc::new(Mutex::new(Default::default())));
         let (first, second) = (renderer().unwrap(), renderer().unwrap());
         assert!(Arc::ptr_eq(&first.pipelines, &second.pipelines));
-        let cell = first.pipelines.programs.lock()[&program_key(&HANDED)].clone();
-        assert!(cell.wait().is_some());
+        assert!(
+            first
+                .pipelines
+                .programs
+                .lock()
+                .contains_key(&program_key(&HANDED))
+        );
+        assert!(first.pipelines.program(&HANDED).is_some());
     }
 
     #[test]
