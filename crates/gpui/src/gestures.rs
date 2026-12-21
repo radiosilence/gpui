@@ -841,6 +841,25 @@ impl TouchGestureRecognizer {
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
+                // A flick quick enough to lift before a movement past the
+                // slop was delivered is a pan, not a tap where it lifted.
+                pending @ TouchGestureState::Pending { .. }
+                    if matches!(
+                        &pending,
+                        TouchGestureState::Pending { touch, .. }
+                            if touch.id == event.id
+                                && (event.position - touch.start_position).magnitude()
+                                    > f64::from(self.tuning.touch_slop)
+                    ) =>
+                {
+                    self.state = pending;
+                    let moved = TouchEvent {
+                        phase: TouchPhase::Moved,
+                        ..event.clone()
+                    };
+                    recognized.extend(self.handle_event_at(&moved, now));
+                    recognized.extend(self.handle_event_at(event, now));
+                }
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
                     let tap_count = match &self.last_tap {
                         Some(tap)
@@ -1656,6 +1675,38 @@ mod tests {
         assert_eq!(down.click_count, 1);
         assert_eq!(down.position, point(px(12.), px(11.)));
         assert_eq!(up.click_count, 1);
+    }
+
+    #[test]
+    fn a_flick_that_lifts_before_it_is_heard_to_move_is_no_tap() {
+        for tuning in [GestureTuning::default(), resampling()] {
+            let mut recognizer = TouchGestureRecognizer::new(tuning);
+            let now = Instant::now();
+            let lifted = now + Duration::from_millis(30);
+            recognizer.handle_event_at(
+                &touch_event(TouchId(1), TouchPhase::Started, 100., 700.),
+                now,
+            );
+            let mut recognized = recognizer.handle_event_at(
+                &touch_event(TouchId(1), TouchPhase::Ended, 100., 500.),
+                lifted,
+            );
+            recognized.extend(recognizer.tick_frame(lifted + Duration::from_millis(40)));
+
+            let phases: Vec<_> = recognized
+                .iter()
+                .map(|gesture| match gesture {
+                    RecognizedTouchGesture::Scroll(scroll) => scroll.touch_phase,
+                    other => panic!("expected a pan alone, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(phases.first(), Some(&TouchPhase::Started));
+            assert!(phases.contains(&TouchPhase::Ended), "{phases:?}");
+            assert!(
+                vertical_movement(&recognized) <= -200.,
+                "the content goes at least as far as the finger did"
+            );
+        }
     }
 
     #[test]

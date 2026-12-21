@@ -2602,13 +2602,16 @@ impl Window {
                 // is presented again with no frame drawn: as often as its
                 // pacing allows, and no more often than the window's frame
                 // limits, which hold these presents as they hold frames.
+                // Demand served above already took this request's slot under
+                // those limits, so a shader its callbacks moved is shown now.
                 let shader_present = !should_draw
                     && !needs_present
                     && handle
                         .update(&mut cx, |_, window, _| window.wants_shader_present())
                         .unwrap_or(false);
-                let shader_present_held =
-                    shader_present && frame_pacer.should_defer(now, frame_limit);
+                let shader_present_held = shader_present
+                    && !has_frame_demand
+                    && frame_pacer.should_defer(now, frame_limit);
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -11821,6 +11824,55 @@ mod tests {
             test_window.frame_cadence(),
             Some(FrameCadence::EveryRefresh)
         );
+    }
+
+    /// A listener moving a shader from next-frame callbacks, as a resampled
+    /// touch pan does, takes one frame slot a refresh: the present showing it
+    /// is not then held to the limit a second time.
+    #[gpui::test]
+    fn a_shader_moved_by_a_next_frame_callback_is_presented_within_the_frame_limit(
+        cx: &mut TestAppContext,
+    ) {
+        // Short enough that every request in the test may take a slot.
+        let limit = Duration::from_millis(5);
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    low_power_frame_interval: Some(limit),
+                    ..Default::default()
+                },
+                {
+                    let uniforms = uniforms.clone();
+                    move |_, cx| cx.new(|_| MovingShader(uniforms))
+                },
+            )
+            .expect("open test window");
+        let test_window = cx.test_window(window.into());
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        cx.app.borrow_mut().power_mode = crate::PowerMode::LowPower;
+        assert!(test_window.simulate_scheduled_frame());
+
+        for step in 1..=5 {
+            std::thread::sleep(limit * 2);
+            let presents = test_window.present_count();
+            let uniforms = uniforms.clone();
+            cx.update_window(window.into(), |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    uniforms.set(0, step as f32);
+                });
+            })
+            .unwrap();
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            assert_eq!(
+                test_window.present_count(),
+                presents + 1,
+                "step {step} is shown at the refresh that moved it"
+            );
+        }
     }
 
     struct RootView {
