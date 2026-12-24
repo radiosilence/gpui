@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::hash_map::Entry,
     sync::{
@@ -47,12 +46,13 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use crate::linux::platform::clipboard_image;
+use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-static CLIPBOARD: Mutex<Option<GlobalClipboard>> = parking_lot::const_mutex(None);
+static CLIPBOARD: Mutex<Option<GlobalClipboard>> = Mutex::new(None);
 
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
@@ -125,7 +125,6 @@ struct Inner {
 
     clipboard: Selection,
     primary: Selection,
-    secondary: Selection,
 
     handover_state: Mutex<ManagerHandoverState>,
     handover_cv: Condvar,
@@ -220,7 +219,6 @@ impl Inner {
             atoms,
             clipboard: Selection::default(),
             primary: Selection::default(),
-            secondary: Selection::default(),
             handover_state: Mutex::new(ManagerHandoverState::Idle),
             handover_cv: Condvar::new(),
             serve_stopped: AtomicBool::new(false),
@@ -483,25 +481,22 @@ impl Inner {
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
         match selection {
-            ClipboardKind::Clipboard => self.atoms.CLIPBOARD,
+            ClipboardKind::Standard => self.atoms.CLIPBOARD,
             ClipboardKind::Primary => self.atoms.PRIMARY,
-            ClipboardKind::Secondary => self.atoms.SECONDARY,
         }
     }
 
     fn selection_of(&self, selection: ClipboardKind) -> &Selection {
         match selection {
-            ClipboardKind::Clipboard => &self.clipboard,
+            ClipboardKind::Standard => &self.clipboard,
             ClipboardKind::Primary => &self.primary,
-            ClipboardKind::Secondary => &self.secondary,
         }
     }
 
     fn kind_of(&self, atom: Atom) -> Option<ClipboardKind> {
         match atom {
-            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Clipboard),
+            a if a == self.atoms.CLIPBOARD => Some(ClipboardKind::Standard),
             a if a == self.atoms.PRIMARY => Some(ClipboardKind::Primary),
-            a if a == self.atoms.SECONDARY => Some(ClipboardKind::Secondary),
             _ => None,
         }
     }
@@ -567,7 +562,7 @@ impl Inner {
         }
         if self.kind_of(event.selection).is_none() {
             log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                "Received a SelectionNotify for a selection other than CLIPBOARD or PRIMARY. This is unexpected."
             );
             return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
@@ -688,7 +683,7 @@ impl Inner {
             Some(kind) => kind,
             None => {
                 log::warn!(
-                    "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                    "Received a selection request to a selection other than CLIPBOARD or PRIMARY. This is unexpected."
                 );
                 return Ok(());
             }
@@ -792,12 +787,12 @@ impl Inner {
             return Ok(());
         }
 
-        if !self.is_owner(ClipboardKind::Clipboard)? {
+        if !self.is_owner(ClipboardKind::Standard)? {
             // We are not owning the clipboard, nothing to do.
             return Ok(());
         }
         if self
-            .selection_of(ClipboardKind::Clipboard)
+            .selection_of(ClipboardKind::Standard)
             .data
             .read()
             .is_none()
@@ -1103,39 +1098,37 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set(
         &self,
-        message: Cow<'_, str>,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self
-            .inner
-            .server
-            .conn
-            .intern_atom(false, image.format.mime_type().as_bytes())
-            .map_err(into_unknown)?
-            .reply()
-            .map_err(into_unknown)?
-            .atom;
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format,
-        }];
+        let mut data = Vec::new();
+        if let ClipboardKind::Standard = selection
+            && let Some(image) = clipboard_image(item)
+        {
+            let format = self
+                .inner
+                .server
+                .conn
+                .intern_atom(false, image.format.mime_type().as_bytes())
+                .map_err(into_unknown)?
+                .reply()
+                .map_err(into_unknown)?
+                .atom;
+            data.push(ClipboardData {
+                bytes: image.bytes.clone(),
+                format,
+            });
+        }
+        let text = item.text();
+        if text.is_some() || data.is_empty() {
+            data.push(ClipboardData {
+                bytes: text.unwrap_or_default().into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
         self.inner.write(data, selection, wait)
     }
 
@@ -1210,7 +1203,7 @@ impl Drop for Clipboard {
 }
 
 /// Threads handing a dropped clipboard's data to the clipboard manager.
-static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = parking_lot::const_mutex(Vec::new());
+static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Waits for dropped clipboards to finish handing their data to the clipboard manager.
 ///
@@ -1265,27 +1258,6 @@ fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
     Error::Unknown {
         description: error.to_string(),
     }
-}
-
-/// Clipboard selection
-///
-/// Linux has a concept of clipboard "selections" which tend to be used in different contexts. This
-/// enum provides a way to get/set to a specific clipboard
-///
-/// See <https://specifications.freedesktop.org/clipboards-spec/clipboards-0.1.txt> for a better
-/// description of the different clipboards.
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum ClipboardKind {
-    /// Typically used selection for explicit cut/copy/paste actions (ie. windows/macos like
-    /// clipboard behavior)
-    Clipboard,
-
-    /// Typically used for mouse selections and/or currently selected text. Accessible via middle
-    /// mouse click.
-    Primary,
-
-    /// The secondary clipboard is rarely used but theoretically available on X11.
-    Secondary,
 }
 
 /// Configuration on how long to wait for a new X11 copy event is emitted.

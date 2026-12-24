@@ -120,6 +120,7 @@ pub(crate) fn test(args: TokenStream, function: TokenStream) -> TokenStream {
 pub(crate) struct TestHarness {
     setup: Tokens,
     teardown: Tokens,
+    borrowed_apps: Vec<(Ident, Ident)>,
     needs_executor: bool,
 }
 
@@ -132,25 +133,23 @@ impl TestHarness {
     pub(crate) fn context(&mut self, test_name: &Ident, ix: usize, kind: ContextKind) -> Tokens {
         let cx = format_ident!("cx_{ix}");
         self.setup.extend(quote! {
-            let mut #cx = ::gpui::TestAppContext::build(
-                dispatcher.clone(),
-                Some(stringify!(#test_name)),
+            let mut #cx = ::gpui::TestAppContext::for_test(
+                runtime.scheduler(),
+                stringify!(#test_name),
             );
-            let _entity_refcounts = #cx.app.borrow().ref_counts_drop_handle();
+            let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
         });
         let argument = match kind {
             ContextKind::App => {
-                let lock = format_ident!("cx_{ix}_lock");
-                self.setup
-                    .extend(quote!(let mut #lock = #cx.app.borrow_mut();));
-                self.teardown.extend(quote!(drop(#lock);));
-                quote!(&mut #lock)
+                let app = format_ident!("app_{ix}");
+                self.borrowed_apps.push((cx.clone(), app.clone()));
+                quote!(#app)
             }
             ContextKind::TestApp => quote!(&mut #cx),
         };
         self.teardown.extend(quote! {
             #cx.run_until_parked();
-            #cx.executor().forbid_parking();
+            ::gpui::TestBackgroundExecutorExt::forbid_parking(#cx.background_executor());
             #cx.quit();
             #cx.run_until_parked();
             drop(#cx);
@@ -172,29 +171,37 @@ impl TestHarness {
         let Self {
             setup,
             teardown,
+            borrowed_apps,
             needs_executor,
         } = self;
         let needs_executor = needs_executor || asyncness.is_some();
-        let executor = needs_executor.then(|| quote! {
-            let foreground_executor = ::gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
+        let executor = needs_executor.then(|| {
+            quote! {
+                let foreground_executor = ::gpui::ForegroundExecutor::from(runtime.scheduler().foreground());
+            }
         });
         let call = match asyncness {
-            Some(_) => quote!(foreground_executor.block_test(#call)),
+            Some(_) => {
+                quote!(::gpui::TestForegroundExecutorExt::block_test(&foreground_executor, #call))
+            }
             None => call,
         };
+        let call = borrowed_apps
+            .into_iter()
+            .rev()
+            .fold(call, |call, (cx, app)| quote!(#cx.update(|#app| #call)));
         let binding = result.as_ref().map(|name| quote!(let #name =));
         let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
 
-        // Keep every context's refcounts alive through the final drain: pending
-        // tasks can hold entity handles even after all runnable work has stopped.
+        // Keep every context's refcounts alive while the runtime cancels pending
+        // tasks: they can hold entity handles even after all runnable work has stopped.
         quote! {
             #executor
             #setup
             #binding #call;
             #drop_executor
             #teardown
-            dispatcher.drain_tasks();
-            drop(dispatcher);
+            runtime.finish();
             #result
         }
     }
@@ -260,7 +267,7 @@ fn generate_test_function(
                 #num_iterations,
                 &[#seeds],
                 #max_retries,
-                &mut |dispatcher, _seed| { #body },
+                &mut |runtime, _seed| { #body },
                 #on_failure_fn_name,
             );
         }

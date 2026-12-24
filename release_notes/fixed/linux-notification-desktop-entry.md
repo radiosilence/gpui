@@ -1,0 +1,1 @@
+gpui_platform_linux: Set the `desktop-entry` hint on system notifications from the configured app identifier so Linux notification daemons display the application icon and group notifications under the application.

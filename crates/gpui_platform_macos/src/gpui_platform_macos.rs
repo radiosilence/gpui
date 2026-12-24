@@ -6,6 +6,7 @@
 
 mod display;
 mod display_link;
+mod drawable_request;
 mod events;
 mod keyboard;
 mod pasteboard;
@@ -13,7 +14,7 @@ mod quick_look;
 mod shader_presents;
 mod system_notifications;
 
-use gpui_platform_apple::metal_renderer as renderer;
+use gpui_renderer_metal as renderer;
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
 /// be created on the main thread.
@@ -21,10 +22,10 @@ use gpui_platform_apple::metal_renderer as renderer;
 pub use gpui_platform_apple::AppleTextSystem;
 
 pub mod metal_renderer {
-    pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
+    pub use gpui_renderer_metal::SurfaceBounds;
 
     #[cfg(any(test, feature = "headless-renderer"))]
-    pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer;
+    pub use gpui_renderer_metal::MetalHeadlessRenderer;
 }
 
 mod platform;

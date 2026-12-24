@@ -10,11 +10,6 @@
 //! reports each completed activity interval containing hangs as a
 //! [`HangIncident`].
 
-use std::time::Duration;
-
-use gpui_scheduler::Instant;
-use serde::Serialize;
-
 #[cfg(not(target_family = "wasm"))]
 mod monitor;
 #[cfg(not(target_family = "wasm"))]
@@ -22,14 +17,19 @@ pub(crate) use monitor::HangMonitor;
 #[cfg(not(target_family = "wasm"))]
 pub use monitor::{HangMonitorConfig, HangMonitorError, HangMonitorPoll, HangMonitorPollReason};
 
-/// Version of the power/visibility-aware measurement rules.
-pub const MEASUREMENT_VERSION: u32 = 3;
-
 use super::SerializedLocation;
 use super::journal::{
     ForegroundEvent, ForegroundJournal, ForegroundJournalCollector, ForegroundJournalEntry,
     FrameSnapshot, IntervalBoundary, IntervalSealer,
 };
+
+use std::time::Duration;
+
+use gpui_scheduler::Instant;
+use serde::Serialize;
+
+/// Version of the power/visibility-aware measurement rules.
+pub const MEASUREMENT_VERSION: u32 = 3;
 
 /// Detects foreground hangs by polling the journal.
 ///
@@ -661,6 +661,7 @@ impl HangIncident {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -1019,6 +1020,9 @@ mod tests {
                 assert!(matches!(second, Ok(Err(HangMonitorError::AlreadyStarted))));
             }
         });
+
+        // Teardown flushes the first monitor, which wakes the scheduler from its OS thread.
+        cx.executor().allow_parking();
     }
 
     #[test]
@@ -1622,7 +1626,7 @@ mod tests {
             input: Rc::default(),
             action: Rc::default(),
         };
-        let (view, cx) = cx.add_window_view(|_, cx| HangyView {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| HangyView {
             controls: controls.clone(),
             focus_handle: cx.focus_handle(),
         });
@@ -1710,7 +1714,7 @@ mod tests {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 16, cx.executor().into());
         let mut collector = journal.collector();
-        let (_view, cx) = cx.add_window_view(|_, cx| SlowParent {
+        let (_view, ref mut cx) = cx.add_window_view(|_, cx| SlowParent {
             clock: clock.clone(),
             child: cx
                 .new(|_| SlowChild {
@@ -1804,7 +1808,7 @@ mod tests {
     /// it directly, unlike `advance_clock`, doesn't run any tasks, so views
     /// and handlers can use it to simulate taking time.
     fn test_clock(cx: &TestAppContext) -> Arc<TestClock> {
-        cx.dispatcher.scheduler().clock()
+        cx.scheduler().clock()
     }
 
     struct Injection {

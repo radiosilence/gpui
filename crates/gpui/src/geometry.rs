@@ -1994,10 +1994,10 @@ impl Edges<DefiniteLength> {
         }
     }
 
-    /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
+    /// Resolves horizontal edges against the supplied width and vertical edges against the height.
     ///
-    /// This method allows for a `DefiniteLength` value to be converted into pixels, taking into account
-    /// the size of the parent element (for percentage-based lengths) and the size of a rem unit (for rem-based lengths).
+    /// This is appropriate for positional insets. For padding, all four percentages
+    /// use the containing block's width instead.
     ///
     /// # Arguments
     ///
@@ -2631,7 +2631,7 @@ impl From<Pixels> for Corners<Pixels> {
     }
 }
 
-/// Represents an angle in Radians
+/// An angle in radians. See [`radians`], [`degrees`], [`gradians`] and [`turns`].
 #[derive(
     Clone,
     Copy,
@@ -2651,43 +2651,67 @@ impl From<Pixels> for Corners<Pixels> {
 #[repr(transparent)]
 pub struct Radians(pub f32);
 
-/// Create a `Radian` from a raw value
-pub fn radians(value: f32) -> Radians {
+/// Creates an angle in radians. One turn is 2π radians.
+pub const fn radians(value: f32) -> Radians {
     Radians(value)
 }
 
-/// A type representing a percentage value.
-#[derive(
-    Clone,
-    Copy,
-    Default,
-    Add,
-    AddAssign,
-    Sub,
-    SubAssign,
-    Neg,
-    Div,
-    DivAssign,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Debug,
-)]
-#[repr(transparent)]
-pub struct Percentage(pub f32);
-
-/// Generate a `Radian` from a percentage of a full circle.
-pub fn percentage(value: f32) -> Percentage {
-    debug_assert!(
-        (0.0..=1.0).contains(&value),
-        "Percentage must be between 0 and 1"
-    );
-    Percentage(value)
+/// Creates an angle in degrees. One turn is 360 degrees.
+pub const fn degrees(value: f32) -> Radians {
+    radians(value.to_radians())
 }
 
-impl From<Percentage> for Radians {
-    fn from(value: Percentage) -> Self {
-        radians(value.0 * std::f32::consts::PI * 2.0)
+/// Creates an angle in gradians. One turn is 400 gradians.
+pub const fn gradians(value: f32) -> Radians {
+    turns(value / 400.)
+}
+
+/// Creates an angle in turns, preserving negative and multiple revolutions.
+pub const fn turns(value: f32) -> Radians {
+    radians(value * std::f32::consts::TAU)
+}
+
+#[expect(deprecated)]
+pub(crate) mod legacy_angles {
+    use crate::{Radians, turns};
+    use derive_more::{Add, AddAssign, Div, DivAssign, Neg, Sub, SubAssign};
+    use serde::{Deserialize, Serialize};
+
+    /// A fraction of a full turn.
+    #[deprecated(since = "0.4.0", note = "use Radians and turns(value) instead")]
+    #[derive(
+        Clone,
+        Copy,
+        Default,
+        Add,
+        AddAssign,
+        Sub,
+        SubAssign,
+        Neg,
+        Div,
+        DivAssign,
+        PartialEq,
+        Serialize,
+        Deserialize,
+        Debug,
+    )]
+    #[repr(transparent)]
+    pub struct Percentage(pub f32);
+
+    /// Creates a fraction of a full turn between zero and one.
+    #[deprecated(since = "0.4.0", note = "use turns(value) instead")]
+    pub fn percentage(value: f32) -> Percentage {
+        debug_assert!(
+            (0.0..=1.0).contains(&value),
+            "Percentage must be between 0 and 1"
+        );
+        Percentage(value)
+    }
+
+    impl From<Percentage> for Radians {
+        fn from(value: Percentage) -> Self {
+            turns(value.0)
+        }
     }
 }
 
@@ -3366,16 +3390,11 @@ impl<'a> std::iter::Sum<&'a ScaledPixels> for ScaledPixels {
     }
 }
 
-/// Represents a length in rems, a unit based on the font-size of the window, which can be assigned with [`Window::set_rem_size`][set_rem_size].
+/// A multiple of [`Window::rem_size`](crate::Window::rem_size), which defaults to 16px.
 ///
-/// Rems are used for defining lengths that are scalable and consistent across different UI elements.
-/// The value of `1rem` is typically equal to the font-size of the root element (often the `<html>` element in browsers),
-/// making it a flexible unit that adapts to the user's text size preferences. In this framework, `rems` serve a similar
-/// purpose, allowing for scalable and accessible design that can adjust to different display settings or user preferences.
-///
-/// For example, if the root element's font-size is `16px`, then `1rem` equals `16px`. A length of `2rems` would then be `32px`.
-///
-/// [set_rem_size]: crate::Window::set_rem_size
+/// Unlike CSS, GPUI does not derive this size from the root element's font size.
+/// Set it for the window with [`Window::set_rem_size`](crate::Window::set_rem_size)
+/// or override it for a subtree with [`Window::with_rem_size`](crate::Window::with_rem_size).
 #[derive(Clone, Copy, Default, Add, Sub, Mul, Div, Neg, PartialEq)]
 pub struct Rems(pub f32);
 
@@ -3428,10 +3447,8 @@ impl TryFrom<&'_ str> for Rems {
 
 /// Represents an absolute length in pixels or rems.
 ///
-/// `AbsoluteLength` can be either a fixed number of pixels, which is an absolute measurement not
-/// affected by the current font size, or a number of rems, which is relative to the font size of
-/// the root element. It is used for specifying dimensions that are either independent of or
-/// related to the typographic scale.
+/// Both units can be resolved without knowing the containing block's size
+/// or the current element's font size.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum AbsoluteLength {
     /// A length in pixels.
@@ -3589,16 +3606,12 @@ impl Serialize for AbsoluteLength {
     }
 }
 
-/// A non-auto length that can be defined in pixels, rems, or percent of parent.
-///
-/// This enum represents lengths that have a specific value, as opposed to lengths that are automatically
-/// determined by the context. It includes absolute lengths in pixels or rems, and relative lengths as a
-/// fraction of the parent's size.
+/// A non-auto length in pixels, rems, or a fraction of a property-specific base.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum DefiniteLength {
     /// An absolute length specified in pixels or rems.
     Absolute(AbsoluteLength),
-    /// A relative length specified as a fraction of the parent's size, between 0 and 1.
+    /// A fraction of the reference size, where `1.0` means 100%. See [`relative`].
     Fraction(f32),
 }
 
@@ -3652,7 +3665,7 @@ impl Display for DefiniteLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DefiniteLength::Absolute(length) => write!(f, "{length}"),
-            DefiniteLength::Fraction(fraction) => write!(f, "{}%", (fraction * 100.0) as i32),
+            DefiniteLength::Fraction(fraction) => write!(f, "{}%", fraction * 100.0),
         }
     }
 }
@@ -3744,10 +3757,10 @@ impl Default for DefiniteLength {
     }
 }
 
-/// A length that can be defined in pixels, rems, percent of parent, or auto.
+/// A length in pixels, rems, percentages, or `auto`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Length {
-    /// A definite length specified either in pixels, rems, or as a fraction of the parent's size.
+    /// A length specified in pixels, rems, or as a fraction of a reference size.
     Definite(DefiniteLength),
     /// An automatic length that is determined by the context in which it is used.
     Auto,
@@ -3828,18 +3841,10 @@ impl Serialize for Length {
     }
 }
 
-/// Constructs a `DefiniteLength` representing a relative fraction of a parent size.
+/// Constructs a fraction of a reference size. For example, `relative(1.5)` means 150%.
 ///
-/// This function creates a `DefiniteLength` that is a specified fraction of a parent's dimension.
-/// The fraction should be a floating-point number between 0.0 and 1.0, where 1.0 represents 100% of the parent's size.
-///
-/// # Arguments
-///
-/// * `fraction` - The fraction of the parent's size, between 0.0 and 1.0.
-///
-/// # Returns
-///
-/// A `DefiniteLength` representing the relative length as a fraction of the parent's size.
+/// The property determines the reference size and allowed range. For example,
+/// padding uses the containing block's width, while line height uses the element's font size.
 pub const fn relative(fraction: f32) -> DefiniteLength {
     DefiniteLength::Fraction(fraction)
 }
@@ -4109,6 +4114,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angle_units_preserve_direction_and_revolutions() {
+        const QUARTER: Radians = radians(std::f32::consts::FRAC_PI_2);
+        const ANGLES: [Radians; 3] = [degrees(90.), gradians(100.), turns(0.25)];
+        assert_eq!(ANGLES, [QUARTER; 3]);
+        assert_eq!(degrees(-90.), -QUARTER);
+        assert_eq!(gradians(-100.), -QUARTER);
+        assert_eq!(turns(-0.25), -QUARTER);
+        assert_eq!(turns(2.5), radians(2.5 * std::f32::consts::TAU));
+    }
+
+    #[test]
+    fn fractional_percentages_round_trip() {
+        for value in ["12.5%", "0.5%", "-12.5%", "150.25%"] {
+            let length = Length::try_from(value).unwrap();
+            assert_eq!(length.to_string(), value);
+        }
+    }
 
     #[test]
     fn test_pixels_to_i32() {

@@ -11,10 +11,10 @@ use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
 use gpui::FrameCadence;
-use gpui_platform_apple::{
-    display_link::{CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents},
-    metal_renderer::PresentPlan,
+use gpui_platform_apple::display_link::{
+    CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents,
 };
+use gpui_renderer_metal::PresentPlan;
 use gpui_scheduler::Instant;
 use objc2::{
     rc::Retained,

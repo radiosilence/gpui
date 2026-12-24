@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/koan' }}
-      - run: cargo test --locked -p gpui-koan-apple -p gpui-koan-macos --features gpui-koan-macos/runtime_shaders
+      - run: cargo test --locked -p gpui-koan-apple -p gpui-koan-metal -p gpui-koan-macos --features gpui-koan-macos/runtime_shaders
       - name: Check iOS
         run: |
           rustup target add aarch64-apple-ios-sim

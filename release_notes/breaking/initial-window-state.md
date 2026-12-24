@@ -25,6 +25,10 @@ match params.window_bounds {
 }
 ```
 
+Interpret the bounds the way your `PlatformWindow::bounds` reports them, for
+example as the outer frame if `bounds` includes a titlebar. Bounds saved from
+`Window::window_bounds` then reopen the window where it was.
+
 If your native constructor already applies the requested state, skip the
 toggle or you'll undo it. Check that leaving fullscreen or restoring a
 maximized window returns it to the supplied bounds.

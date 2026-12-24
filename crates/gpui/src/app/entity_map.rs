@@ -1,4 +1,4 @@
-use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
+use crate::{App, AppContext, GpuiBorrow, Window, WindowContext, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 #[cfg(any(test, gpui_leak_detection))]
@@ -209,7 +209,7 @@ impl EntityMap {
     /// recorded them are skipped, because the window would otherwise subscribe
     /// to them again after `App` has cleaned up their subscriptions, and
     /// nothing would clean those up.
-    pub(crate) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
         let ref_counts = self.ref_counts.read();
         self.accessed_entities.get_mut().innermost().extend(
             entities
@@ -219,7 +219,7 @@ impl EntityMap {
     }
 
     /// Clears the accessed entities and ends any scope left open.
-    pub(crate) fn clear_accessed(&mut self) {
+    pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
         accessed_entities.frame.clear();
@@ -246,7 +246,7 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub(crate) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
@@ -255,7 +255,7 @@ impl EntityMap {
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub(crate) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+    pub(super) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
@@ -583,10 +583,18 @@ impl<T: 'static> Entity<T> {
         cx.update_entity(self, update)
     }
 
-    /// Updates the entity referenced by this handle with the given function.
+    /// Borrows the entity mutably until the guard is dropped, then notifies observers.
+    /// Requires direct access to an [`App`]. For scoped contexts such as
+    /// [`crate::AsyncApp`], use [`Self::update`] or borrow inside [`AppContext::update_app`].
+    ///
+    /// ```compile_fail,E0277
+    /// fn borrow<T: 'static>(entity: &gpui::Entity<T>, cx: &mut gpui::AsyncApp) {
+    ///     let _guard = entity.as_mut(cx);
+    /// }
+    /// ```
     #[inline]
-    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
-        cx.as_mut(self)
+    pub fn as_mut<'a, C: std::borrow::BorrowMut<App>>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
+        GpuiBorrow::new(self, cx.borrow_mut())
     }
 
     /// Updates the entity referenced by this handle with the given function.
@@ -598,11 +606,10 @@ impl<T: 'static> Entity<T> {
         })
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the window has been closed.
+    /// Updates this entity with its window, as resolved by
+    /// [`WindowContext::update_window_entity`].
     #[inline]
-    pub fn update_in<R, C: VisualContext>(
+    pub fn update_in<R, C: WindowContext>(
         &self,
         cx: &mut C,
         update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
@@ -895,9 +902,8 @@ impl<T: 'static> WeakEntity<T> {
         Ok(cx.update_entity(&entity, update))
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the entity has been released.
+    /// Updates the entity with its current window. Returns an error if the entity
+    /// was released or its window is unavailable.
     #[inline(always)]
     pub fn update_in<C, R>(
         &self,
@@ -1266,17 +1272,10 @@ impl fmt::Debug for BacktraceFormatter {
                 && let Some(filename) = name.as_str()
             {
                 match filename {
-                    "test::run_test_in_process"
-                    | "gpui_scheduler::executor::spawn_local_with_source_location::impl$1::poll<core::pin::Pin<alloc::boxed::Box<dyn$<core::future::future::Future<assoc$<Output,enum2$<core::result::Result<workspace::OpenResult,anyhow::Error> > > > >,alloc::alloc::Global> > >" => {
-                        strip = true
-                    }
+                    "test::run_test_in_process" => break,
                     "gpui::app::entity_map::LeakDetector::handle_created" => {
                         strip = false;
                         continue;
-                    }
-                    "zed::main" => {
-                        strip = true;
-                        f.frame().backtrace_frame(frame)?;
                     }
                     _ => {}
                 }
@@ -1293,7 +1292,7 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use crate::EntityMap;
+    use super::EntityMap;
     use gpui_util::collections::FxHashSet;
 
     struct TestEntity {
