@@ -2989,8 +2989,16 @@ vertex float4 blur_compose_vertex(
     return float4(ndc, 0.0, 1.0);
 }
 
+// The blurred backdrop, and how much of what it was read from it replaces.
+// In a group with no ground of its own the backdrop is not opaque: its alpha
+// says how much of it there is, and what is under it would show through.
+struct BlurComposed {
+    float4 color [[color(0), index(0)]];
+    float4 coverage [[color(0), index(1)]];
+};
+
 // The blurred backdrop over the rounded bounds, premultiplied.
-fragment float4 blur_compose(
+fragment BlurComposed blur_compose(
     float4 position [[position]],
     constant BlurParams &p [[buffer(0)]],
     texture2d<float> blurred [[texture(0)]]
@@ -3005,7 +3013,7 @@ fragment float4 blur_compose(
     float2 q = abs(d) - half_size + r;
     float distance = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     float coverage = saturate(0.5 - distance) * p.pass.z;
-    return color * coverage;
+    return { color * coverage, float4(coverage) };
 }
 "#;
 
@@ -3049,8 +3057,8 @@ impl BlurPipelines {
                     color.setAlphaBlendOperation(MTLBlendOperation::Add);
                     color.setSourceRGBBlendFactor(MTLBlendFactor::One);
                     color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-                    color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-                    color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                    color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSource1Color);
+                    color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSource1Alpha);
                 }
                 device
                     .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -4752,6 +4760,40 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         for (x, y) in [(4, 4), (10, 16), (60, 30), (30, 4)] {
             assert_eq!(blurred.get_pixel(x, y), sharp.get_pixel(x, y), "({x}, {y})");
         }
+    }
+
+    // Over a clear ground, as a group with none of its own is, the blur takes
+    // the place of what it was read from: the mark is spread, and no longer
+    // there sharp under its own blur.
+    #[test]
+    fn a_backdrop_blur_replaces_what_is_under_it_over_a_clear_ground() {
+        let viewport = size(DevicePixels(64), DevicePixels(32));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(Default::default()))).unwrap();
+        let mut over_the_mark = |ground: Option<gpui::Hsla>| {
+            let mut scene = Scene::default();
+            if let Some(ground) = ground {
+                scene.insert_primitive(solid(blur_rect(0., 0., 64., 32.), ground));
+            }
+            scene.insert_primitive(solid(blur_rect(30., 14., 4., 4.), gpui::white()));
+            scene.insert_primitive(backdrop_blur(blur_rect(8., 4., 48., 24.), 4., 0.));
+            scene.finish();
+            renderer.update_transparency(ground.is_none());
+            let image = renderer.render_scene_to_image(&scene, viewport).unwrap();
+            // How much white there is: an image read back has its alpha
+            // divided out of its colours.
+            [32, 26].map(|x| {
+                let [_, white, _, alpha] = image.get_pixel(x, 16).0;
+                (u32::from(white) * u32::from(alpha) / 255) as u8
+            })
+        };
+        let grounded = over_the_mark(Some(gpui::black()));
+        let clear = over_the_mark(None);
+        assert!(grounded[0] < 100, "spread: {grounded:?}");
+        assert!(
+            grounded.iter().zip(clear).all(|(a, b)| a.abs_diff(b) <= 2),
+            "{clear:?} over a clear ground, {grounded:?} over a black one"
+        );
     }
 
     // An opaque quad painted after a blur is left to the quad pass, which
