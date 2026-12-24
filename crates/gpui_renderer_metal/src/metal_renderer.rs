@@ -4780,13 +4780,18 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             scene.finish();
             renderer.update_transparency(ground.is_none());
             let image = renderer.render_scene_to_image(&scene, viewport).unwrap();
-            (luma(&image, 32, 16), luma(&image, 26, 16))
+            // How much white there is: an image read back has its alpha
+            // divided out of its colours.
+            [32, 26].map(|x| {
+                let [_, white, _, alpha] = image.get_pixel(x, 16).0;
+                (u32::from(white) * u32::from(alpha) / 255) as u8
+            })
         };
         let grounded = over_the_mark(Some(gpui::black()));
         let clear = over_the_mark(None);
-        assert!(grounded.0 < 100, "spread: {grounded:?}");
+        assert!(grounded[0] < 100, "spread: {grounded:?}");
         assert!(
-            grounded.0.abs_diff(clear.0) <= 2 && grounded.1.abs_diff(clear.1) <= 2,
+            grounded.iter().zip(clear).all(|(a, b)| a.abs_diff(b) <= 2),
             "{clear:?} over a clear ground, {grounded:?} over a black one"
         );
     }
