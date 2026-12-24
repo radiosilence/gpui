@@ -1,6 +1,6 @@
 use crate::{
-    App, Asset, AssetLogger, Image, ImageDecodeLimits, ReadLimit, RenderImage, Resource,
-    SharedString, SharedUri,
+    App, Asset, AssetLogger, Image, ImageDecodeLimits, RenderImage, Resource, SharedString,
+    SharedUri, file_system::ReadLimit,
 };
 use anyhow::{Result, anyhow};
 use futures::{AsyncReadExt as _, Future};
@@ -62,8 +62,6 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         let file_system = cx.file_system().clone();
@@ -100,7 +98,7 @@ impl Asset for ImageAssetLoader {
                 let svg = svg_renderer
                     .prepare_svg(&bytes, &path, &*file_system)
                     .await?;
-                svg_renderer.render_parsed(&svg, 1.0).map_err(Into::into)
+                svg.into_image(1.0).map_err(Into::into)
             } else {
                 svg_renderer
                     .render_single_frame(&bytes, 1.0)
@@ -262,8 +260,8 @@ mod remote {
         }
     }
 
-    #[test]
-    fn headless_decoder_handles_resources_and_declared_formats() {
+    #[crate::test]
+    fn decoder_handles_resources_and_declared_formats(cx: &mut TestAppContext) {
         use crate::{ImageDecoder, ImageFormat, ImageFrame};
 
         struct Decoder([ImageFormat; 1]);
@@ -300,7 +298,6 @@ mod remote {
             }
         }
 
-        let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
         let resource = Resource::Uri(test_uri());
         let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
         let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
@@ -342,9 +339,9 @@ mod remote {
             }
         }
 
-        cx.set_image_decoder(Arc::new(Reject));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_image_decoder(Arc::new(Reject));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)
             }));
@@ -363,7 +360,7 @@ mod remote {
     fn downloaded_svg_cannot_request_local_files(cx: &mut TestAppContext) {
         struct NoReads;
 
-        impl crate::FileSystem for NoReads {
+        impl crate::file_system::FileSystem for NoReads {
             fn read<'a>(
                 &'a self,
                 path: &'a Path,
@@ -373,9 +370,9 @@ mod remote {
             }
         }
 
-        cx.set_file_system(Arc::new(NoReads));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_file_system(Arc::new(NoReads));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="local.png" width="10" height="10"/></svg>"#)
             }));

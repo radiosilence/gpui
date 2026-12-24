@@ -2,7 +2,7 @@
 //!
 //! Each `SceneSpec` draws a labelled grid in which every cell varies one input, such as a
 //! corner radius or a font size, so that a difference between two images can be named by the
-//! cell it is in. Scenes render through `gpui::HeadlessAppContext` with the platform's real
+//! cell it is in. Scenes render through `gpui::TestAppContext` with the platform's real
 //! text system and headless renderer: Metal on macOS, Direct3D 11 on Windows and wgpu on Linux.
 //!
 //! Every scene renders at each `ScaleFactor` in `SCALE_FACTORS` on a light and a dark

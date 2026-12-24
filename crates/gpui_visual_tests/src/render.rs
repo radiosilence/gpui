@@ -1,10 +1,10 @@
-use std::{borrow::Cow, fs, sync::Arc};
+use std::{borrow::Cow, fs};
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AnyView, AnyWindowHandle, AppContext as _, Context, Entity, FontFallbacks, HeadlessAppContext,
-    IntoElement, ParentElement as _, Pixels, Point, Render, StyleRefinement, Styled as _, Window,
-    div, px, size,
+    AnyView, AnyWindowHandle, AppContext as _, Context, Entity, FontFallbacks, IntoElement,
+    ParentElement as _, Pixels, Point, Render, StyleRefinement, Styled as _, TestAppContext,
+    Window, div, px, size,
 };
 use image::RgbaImage;
 
@@ -122,7 +122,7 @@ impl Default for RenderOptions {
 
 /// Renders scenes with the platform's text system and headless renderer.
 pub struct SceneRenderer {
-    cx: HeadlessAppContext,
+    cx: TestAppContext,
 }
 
 impl SceneRenderer {
@@ -130,11 +130,10 @@ impl SceneRenderer {
     pub fn new() -> Result<Self> {
         gpui_platform::current_headless_renderer()?
             .context("this platform has no headless renderer")?;
-        let cx = HeadlessAppContext::with_platform(
-            gpui_platform::current_text_system(),
-            Arc::new(()),
-            gpui_platform::current_headless_renderer,
-        );
+        let cx = TestAppContext::builder()
+            .with_text_system(gpui_platform::current_text_system())
+            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .build();
         cx.text_system().add_fonts(bundled_fonts()?)?;
         Ok(Self { cx })
     }
@@ -154,7 +153,7 @@ impl SceneRenderer {
         let RenderOptions { offset, caching } = options;
         let palette = variant.backdrop.palette();
         let window_size = size(scene.size.width + offset.x, scene.size.height + offset.y);
-        let window = self.cx.open_window(window_size, |window, cx| {
+        let window = self.cx.open_headless_window(window_size, |window, cx| {
             let view = scene.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -191,7 +190,7 @@ impl SceneRenderer {
             )
         });
         let first = scenes.first().context("no scenes to render")?;
-        let window = self.cx.open_window(window_size, |window, cx| {
+        let window = self.cx.open_headless_window(window_size, |window, cx| {
             let view = first.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -205,7 +204,10 @@ impl SceneRenderer {
             .context("the scene's window has no root view")?;
         let window: AnyWindowHandle = window.into();
         self.cx
-            .simulate_window_scale_factor_change(window, variant.scale.0);
+            .platform()
+            .window(window)
+            .context("the scene's window closed before setting its scale")?
+            .simulate_scale_factor_change(variant.scale.0);
 
         let mut images = Vec::with_capacity(scenes.len());
         for (index, scene) in scenes.iter().enumerate() {
@@ -236,7 +238,10 @@ impl SceneRenderer {
         view: AnyView,
     ) -> Result<Vec<RenderedImage>> {
         self.cx
-            .simulate_window_scale_factor_change(window, variant.scale.0);
+            .platform()
+            .window(window)
+            .context("the scene's window closed before setting its scale")?
+            .simulate_scale_factor_change(variant.scale.0);
         self.settle(window)?;
 
         let mut images = Vec::with_capacity(scene.frames.len());
@@ -282,7 +287,7 @@ impl SceneRenderer {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -291,7 +296,7 @@ impl SceneRenderer {
         self.cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 }

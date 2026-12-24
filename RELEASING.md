@@ -25,8 +25,26 @@ There is no GPUI SHA input or approval pause after planning.
 
 Start a branch from current GPUI `main` with a clean working tree. Set
 `VERSION` and `RELEASE_DATE` to the agreed values (examples below).
-Check that each `#[deprecated]` added since the last release has `since` set
-to `VERSION`. Keep the original `since` values for older deprecations.
+Review both `#[deprecated(...)]` and `#[cfg_attr(..., deprecated(...))]`.
+Include `Cargo.toml` files: deprecated Cargo features use a `#[deprecated(...)]`
+comment immediately above the feature. Find both forms with
+`rg 'deprecated\(' crates -g '*.rs' -g Cargo.toml`.
+For new deprecations, set `since` to `VERSION` and keep the deprecated API
+for this release. Don't reset `since` on older deprecations.
+
+Once a deprecation has shipped for one release, remove the compatibility API
+in the next breaking release:
+
+- For an unconditional deprecation, remove the deprecated item, not just
+  the attribute.
+- For a target-specific deprecation, keep the item on supported targets.
+  For example, replace `#[cfg_attr(not(target_os = "macos"), deprecated(...))]`
+  with `#[cfg(target_os = "macos")]`. If the supported implementation is
+  already gated, delete only the deprecated fallback.
+
+Remove any `#[expect(deprecated)]` or `#[allow(deprecated)]` that the change
+makes unnecessary. Check both supported and unsupported targets and add a
+[breaking release note](release_notes/README.md) with migration steps.
 
 ```sh
 VERSION=0.4.0
@@ -115,11 +133,7 @@ trusted publishing via OIDC. No local publishing token is needed.
   owner invitations for new crates. A tag alone does not prove publication.
 - Check the [GPUI tag](https://github.com/zed-industries/gpui/tags). Its release
   commit's **parent** should be the GPUI revision from the live plan.
-- Check the [website deployment](https://github.com/zed-industries/gpui/actions/workflows/deploy_docs.yml).
-  If auto-deploy is off, run it on GPUI `main` with `target: production`
-  (see [website publishing](website/README.md#publishing)). Follow the links
-  from the [release notes](https://gpui.rs/docs/reference/release-notes/) to
-  the [migration guide](https://gpui.rs/docs/reference/migrations/).
+- Check the [website deployment](https://github.com/zed-industries/gpui/actions/workflows/deploy_docs.yml). If auto-deploy is off, run it on GPUI `main` with `target: production`. Follow the links from the [release notes](https://gpui.rs/docs/reference/release-notes/) to the [migration guide](https://gpui.rs/docs/reference/migrations/).
 - [Draft a GPUI GitHub release](https://github.com/zed-industries/gpui/releases/new)
   using the **existing** `vX.Y.Z` tag. Copy only this version's section from
   [RELEASE_NOTES.md](RELEASE_NOTES.md), preview the links and publish.

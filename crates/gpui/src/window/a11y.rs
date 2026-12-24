@@ -100,11 +100,13 @@
 //!
 //! [`NodeId`]: accesskit::NodeId
 
-use crate::*;
-
 pub(crate) mod debug;
 
+#[cfg(debug_assertions)]
+use crate::EntityId;
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+#[cfg(doc)]
+use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -407,7 +409,11 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    ///
+    /// `root_bounds` is the window's content area, in physical pixels like every other node.
+    /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
+    /// frame. NVDA looks for a status bar at the bottom-left corner.
+    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.focus_ids.clear();
         self.node_bounds.clear();
         mem::swap(
@@ -415,7 +421,8 @@ impl A11y {
             &mut self.retired_action_listeners,
         );
         self.action_listeners.clear();
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.nodes
+            .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
     /// The tree sent in the last frame that built one.
@@ -778,7 +785,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -786,6 +793,7 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -955,13 +963,13 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(None, accesskit::Rect::ZERO);
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame();
+        a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
 

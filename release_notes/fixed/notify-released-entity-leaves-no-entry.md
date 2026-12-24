@@ -1,0 +1,1 @@
+gpui: Notifying an entity that was already released no longer leaves an empty entry in GPUI's window invalidator map. An asset load that finished after its view was dropped left one such entry per view, and nothing removed it.

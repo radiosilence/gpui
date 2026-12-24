@@ -1,10 +1,12 @@
+use crate::elements::interactivity::tooltip::{
+    ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+};
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
-    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
-    WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
-    taffy::LeafMeasurement,
+    AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
+    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow,
+    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine,
+    WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1227,13 +1229,10 @@ impl Element for InteractiveText {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
-        window.with_optional_element_state::<InteractiveTextState, _>(
+        window.with_optional_state_mut::<InteractiveTextState, _>(
             global_id,
             |interactive_state, window| {
-                let mut interactive_state = interactive_state
-                    .map(|interactive_state| interactive_state.unwrap_or_default());
-
-                if let Some(interactive_state) = interactive_state.as_mut() {
+                if let Some(interactive_state) = interactive_state {
                     if self.tooltip_builder.is_some() {
                         self.tooltip_id =
                             set_tooltip_on_window(&interactive_state.active_tooltip, window);
@@ -1246,8 +1245,7 @@ impl Element for InteractiveText {
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
-                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                (hitbox, interactive_state)
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
         )
     }
@@ -1264,10 +1262,10 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
-        window.with_element_state::<InteractiveTextState, _>(
+        window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let interactive_state = interactive_state.get_or_insert_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1413,8 +1411,6 @@ impl Element for InteractiveText {
 
                 self.text
                     .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
-
-                ((), interactive_state)
             },
         );
     }
@@ -1429,7 +1425,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for align in [TextAlign::Center, TextAlign::Right] {
             let text = StyledText::new("AB");
@@ -1475,7 +1471,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_excludes_lines_past_the_clamp(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (ellipsis, expected) in [(false, "α\nβ"), (true, "α\nβ…")] {
             let text = StyledText::new("α\nβ\nγ");
             let layout = text.layout().clone();
@@ -1499,7 +1495,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (text, max_lines, width, expected) in [
             ("a\nb", 1, 160., "a…"),
             ("a\r\nb", 1, 160., "a…"),
@@ -1534,7 +1530,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_preserves_run_styles_when_clamping_nowrap_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let red = crate::red();
         let blue = crate::blue();
         let mut first = TextStyle::default().to_run("α\nβ".len());
@@ -1560,7 +1556,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_maps_byte_offsets_across_hard_lines(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for source in ["AB\nWXYZ", "é\n\n β \n"] {
             let text = StyledText::new(source);
@@ -1693,7 +1689,7 @@ mod tests {
 
     // Keep the sequence in one update so only explicit draws can repaint the links.
     fn with_links(cx: &mut TestAppContext, test: impl FnOnce(LinkView, &mut Window, &mut App)) {
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ranges: vec![0..5, 10..16],
             ..Default::default()
@@ -1740,18 +1736,18 @@ mod tests {
     fn interactive_text_click_spans_wrapped_and_hard_lines(cx: &mut TestAppContext) {
         let source = "é start middle\nβend";
         let start = "é ".len();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0.."é".len(), start..source.len()],
             ..Default::default()
         });
-        let before = view.read_with(cx, |links, _| links.clone());
+        let before = view.read_with(&cx, |links, _| links.clone());
         let middle = source.find("dd").unwrap();
         assert_eq!(before.at(start).y, before.at(middle).y);
         cx.simulate_mouse_down(before.at(start), MouseButton::Left, Default::default());
         cx.simulate_resize(size(px(80.), px(200.)));
-        cx.run_until_parked();
-        let after = view.read_with(cx, |links, _| links.clone());
+        cx.run_frame();
+        let after = view.read_with(&cx, |links, _| links.clone());
         let end = source.find("end").unwrap();
         assert!(after.at(start).y < after.at(middle).y);
         assert!(after.at(middle).y < after.at(end).y);
@@ -1767,13 +1763,13 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let inside = links.at(3);
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
-            window.simulate_mouse_move(links.at(1), cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(links.at(1), cx);
+            window.dispatch_mouse_move(inside, cx);
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(inside + point(px(0.), px(1.)), cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
     }
@@ -1834,7 +1830,7 @@ mod tests {
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let text = SharedString::from("Several words that wrap in a narrow parent");
             let narrow = Size {

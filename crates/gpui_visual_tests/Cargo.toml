@@ -17,7 +17,7 @@ test = false
 doctest = false
 
 [features]
-# Scenes render through `gpui::HeadlessAppContext`, which needs `gpui/test-support`. Without this
+# Scenes render through `gpui::TestAppContext`, which needs `gpui/test-support`. Without this
 # feature the crate only compares images, so that `cargo check --workspace` checks the other
 # crates without `test-support`, and `compare_scenes` builds without GPUI. Tests turn it on
 # through the dev-dependency below.

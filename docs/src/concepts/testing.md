@@ -28,16 +28,45 @@ cargo test --manifest-path crates/gpui/Cargo.toml --example testing --features t
 
 ## Choose a test context {#choose-a-test-context}
 
-Use `TestAppContext` to test code that doesn't need a window. In
+Use `TestAppContext` to drive a simulated application. In
 `basic_testing`, `cx.new` creates an entity, `update` changes its state,
 and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
-Use `VisualTestContext` to test window behavior or rendered elements. Call
+`#[gpui::test]` shuts down the apps it supplies when the test returns. For
+apps you create with `TestAppContext::single()`, a builder or `cx.new_app()`, call
+`cx.quit()` and then `cx.run_until_parked()` outside app updates to run quit
+observers. Dropping the context alone doesn't request shutdown. Dropping the
+last context on a standalone scheduler cancels all pending tasks without
+running them.
+
+Cloning a context keeps its app and foreground session. Use `cx.new_app()`
+for a separate app on the same scheduler. Pass `cx.scheduler().clone()` to a
+test dependency that needs to share the virtual clock and task queue.
+`TestAppContext::builder().with_seed(42).build()` creates an independent
+scheduler with a fixed seed.
+
+Use `VisualTestContext` to test window behavior or rendered elements.
+`cx.add_empty_window()` returns an owned visual context. `cx.add_window_view()`
+returns the root entity and an owned visual context. Bind it as `mut` and pass
+`&mut cx` to helpers that need a mutable context. For an existing window, call
 `VisualTestContext::from_window(window.into(), cx)` with the window opened
 in the test. The visual context's `update` method gives you both `&mut Window`
 and `&mut App`.
+
+Use `cx.platform()` for app-wide controls such as answering a dialog or
+connecting a display. For one window, call `visual.platform_window()` on its
+visual context or `cx.platform().window(handle.into())` on the app context.
+The lookup returns `None` after the window closes.
+
+For headless rendering, configure `TestAppContext::builder()` with
+`with_text_system`, `with_assets` and `with_renderer_factory` as needed.
+Call `open_headless_window` to create a hidden, unfocused window. To capture
+its rendered scene with `capture_screenshot`, the factory must return a
+renderer. Capture delivers a pending frame for that window before readback.
+Use `cx.new_app_builder()` to configure a second app on the same
+scheduler. It starts with default resources, not the first app's resources.
 
 ## Simulate input {#simulate-input}
 
@@ -50,12 +79,36 @@ in the element tree without relying on a key binding or pointer coordinates.
 ```
 
 - Use `simulate_click` to exercise hit testing and a click handler together.
-- Use `simulate_keystrokes` with space-separated keystrokes, such as
-  `"enter escape"`, to exercise key bindings and focus.
-- Use `simulate_input` to type text into the focused element.
+- Use `simulate_keystrokes` with whitespace-separated keystrokes, such as
+  `"enter escape"`, to exercise key bindings and focus. Each key is pressed and
+  released, so Enter and Space also click the focused element.
+- Use `simulate_input` to type literal text into the focused element. For
+  example, `simulate_input("enter")` types five letters instead of pressing
+  the Enter key.
 
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
+
+## Drive a frame {#drive-a-frame}
+
+Opening a simulated window draws its root. Subsequent updates flush effects
+and schedule work without redrawing the window. Before checking layout or
+paint after an update, choose the work your test needs:
+
+- `cx.run_until_parked()` runs ready tasks without delivering display ticks.
+- `cx.run_frame()` delivers one tick to each scheduled window in this app,
+  even on a visual context. It doesn't run queued tasks.
+- `cx.run_until_parked_with_frame()` drains tasks, delivers one tick and
+  drains tasks started by the tick.
+
+Call these between updates. None advances the clock or loops until an
+animation finishes. A callback that requests another frame waits for the
+next tick. To tick only one window, use
+`visual.platform_window().simulate_scheduled_frame()`.
+
+Simulated pointer events deliver a pending frame before hit testing.
+`dispatch_action` redraws a dirty window before resolving the focused
+handler. To inspect what changed after the handler ran, drive another frame.
 
 ## Run queued work {#run-queued-work}
 
@@ -73,7 +126,8 @@ scheduler can't drive, such as real network I/O. Prefer replacing external
 systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
 task's creation site.
 
-For a test that intentionally waits on work GPUI doesn't control, call
+Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for
+executor controls. For a test that waits on work GPUI doesn't control, call
 `cx.executor().allow_parking()`. In `test_allow_parking`, this lets the test
 wait for a value sent from an OS thread.
 
@@ -83,11 +137,10 @@ Use `cx.executor().timer(duration)` with `TestAppContext`, or
 `cx.background_executor().timer(duration)` with `App`, to schedule a timer
 the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
-`cx.executor().advance_clock(duration)` to move the clock forward.
+`cx.advance_clock(duration)` to move the clock forward.
 
-> **Note:** `VisualTestContext::run_until_parked()` can advance to the next GPUI
-> timer after runnable work is exhausted. Use `TestAppContext` to separate
-> running ready work from advancing time when checking a timer boundary.
+You can also call both methods on a `VisualTestContext` through
+its `TestAppContext`.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 
