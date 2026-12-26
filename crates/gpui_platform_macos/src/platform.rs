@@ -176,10 +176,36 @@ pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
 /// The main menu bar and the Dock menu keep separate tables so rebuilding one
 /// surface drops only its replaced actions and never re-points live items on
 /// the other surface at unrelated indices.
+///
+/// A Dock menu can be replaced while it is on screen, where its items keep the
+/// tags they were made with. The actions of the menu AppKit was last given are
+/// kept until it asks for another, and a Dock tag is never used twice, so a
+/// choice made there is the one that was shown.
 #[derive(Default)]
 struct MenuActions {
     main: Vec<(Box<dyn Action>, bool)>,
-    dock: Vec<(Box<dyn Action>, bool)>,
+    dock: DockActions,
+    /// The replaced Dock menu that may still be on screen.
+    open_dock: Option<DockActions>,
+}
+
+#[derive(Default)]
+struct DockActions {
+    /// The first item's place among every Dock item there has been.
+    start: NSInteger,
+    actions: Vec<(Box<dyn Action>, bool)>,
+    /// Whether AppKit was given this menu to show.
+    shown: bool,
+}
+
+impl DockActions {
+    fn end(&self) -> NSInteger {
+        self.start + self.actions.len() as NSInteger
+    }
+
+    fn get(&self, index: NSInteger) -> Option<&(Box<dyn Action>, bool)> {
+        self.actions.get(usize::try_from(index - self.start).ok()?)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -193,24 +219,38 @@ const MAIN_TAG_BASE: NSInteger = 1 << 32;
 const DOCK_TAG_BASE: NSInteger = 2 << 32;
 
 impl MenuActions {
-    fn table(&mut self, surface: MenuSurface) -> &mut Vec<(Box<dyn Action>, bool)> {
+    fn replace(&mut self, surface: MenuSurface) {
         match surface {
-            MenuSurface::Main => &mut self.main,
-            MenuSurface::Dock => &mut self.dock,
+            MenuSurface::Main => self.main.clear(),
+            MenuSurface::Dock => {
+                let next = DockActions {
+                    start: self.dock.end(),
+                    ..Default::default()
+                };
+                let replaced = std::mem::replace(&mut self.dock, next);
+                if replaced.shown {
+                    self.open_dock = Some(replaced);
+                }
+            }
         }
     }
 
-    fn replace(&mut self, surface: MenuSurface) {
-        self.table(surface).clear();
+    /// AppKit is about to show the current Dock menu, so any before it has closed.
+    fn show_dock(&mut self) {
+        self.dock.shown = true;
+        self.open_dock = None;
     }
 
     fn push(&mut self, surface: MenuSurface, action: Box<dyn Action>, disabled: bool) -> NSInteger {
-        let table = self.table(surface);
-        let index = table.len() as NSInteger;
-        table.push((action, disabled));
         match surface {
-            MenuSurface::Main => MAIN_TAG_BASE + index,
-            MenuSurface::Dock => DOCK_TAG_BASE + index,
+            MenuSurface::Main => {
+                self.main.push((action, disabled));
+                MAIN_TAG_BASE + self.main.len() as NSInteger - 1
+            }
+            MenuSurface::Dock => {
+                self.dock.actions.push((action, disabled));
+                DOCK_TAG_BASE + self.dock.end() - 1
+            }
         }
     }
 
@@ -218,12 +258,13 @@ impl MenuActions {
         if tag < MAIN_TAG_BASE {
             return None;
         }
-        let (table, index) = if tag >= DOCK_TAG_BASE {
-            (&self.dock, tag - DOCK_TAG_BASE)
-        } else {
-            (&self.main, tag - MAIN_TAG_BASE)
-        };
-        table.get(index as usize)
+        if tag < DOCK_TAG_BASE {
+            return self.main.get((tag - MAIN_TAG_BASE) as usize);
+        }
+        let index = tag - DOCK_TAG_BASE;
+        self.dock
+            .get(index)
+            .or_else(|| self.open_dock.as_ref()?.get(index))
     }
 }
 
@@ -1680,7 +1721,8 @@ extern "C-unwind" fn handle_dock_menu(
 ) -> *mut AnyObject {
     unsafe {
         let platform = get_mac_platform(this);
-        let state = platform.0.lock();
+        let mut state = platform.0.lock();
+        state.menu_actions.show_dock();
         state.dock_menu.as_ref().map_or(ptr::null_mut(), |menu| {
             Retained::as_ptr(menu).cast_mut().cast::<AnyObject>()
         })
@@ -1770,6 +1812,52 @@ mod menu_action_tests {
         let (resolved, disabled) = actions.get(dock_tag).expect("dock action should remain");
         assert!(resolved.partial_eq(&Second));
         assert!(*disabled);
+    }
+
+    #[test]
+    fn a_dock_menu_on_screen_keeps_its_actions_when_replaced() {
+        let mut actions = MenuActions::default();
+        let first = actions.push(MenuSurface::Dock, First.boxed_clone(), false);
+        let second = actions.push(MenuSurface::Dock, Second.boxed_clone(), false);
+        actions.show_dock();
+
+        // Replaced more than once while it is open, one item shorter.
+        for _ in 0..3 {
+            actions.replace(MenuSurface::Dock);
+            let tag = actions.push(MenuSurface::Dock, Third.boxed_clone(), false);
+            assert!(tag != first && tag != second);
+            assert!(
+                actions
+                    .get(tag)
+                    .is_some_and(|(action, _)| action.partial_eq(&Third))
+            );
+        }
+        assert!(
+            actions
+                .get(first)
+                .is_some_and(|(action, _)| action.partial_eq(&First))
+        );
+        assert!(
+            actions
+                .get(second)
+                .is_some_and(|(action, _)| action.partial_eq(&Second))
+        );
+
+        // Opened again: the menu before it is gone.
+        actions.show_dock();
+        assert!(actions.get(first).is_none());
+        assert!(actions.open_dock.is_none());
+    }
+
+    #[test]
+    fn a_dock_menu_never_shown_is_dropped_when_replaced() {
+        let mut actions = MenuActions::default();
+        for _ in 0..50 {
+            actions.replace(MenuSurface::Dock);
+            push_many(&mut actions, MenuSurface::Dock, 20);
+        }
+        assert_eq!(actions.dock.actions.len(), 20);
+        assert!(actions.open_dock.is_none());
     }
 
     #[test]
