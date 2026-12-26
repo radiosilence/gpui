@@ -4092,9 +4092,6 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     };
     drop(lock);
     frames.begin_frame();
-    if let Some(presents) = &presents {
-        presents.begin_frame();
-    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
@@ -4163,9 +4160,6 @@ fn draw_after_input(this: &AnyObject) {
     };
     drop(lock);
     view_link.clear_pending_wake();
-    if let Some(presents) = &presents {
-        presents.begin_frame();
-    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,

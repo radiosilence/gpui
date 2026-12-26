@@ -26,7 +26,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -44,18 +44,10 @@ pub(crate) struct ShaderPresents {
     whole: Cell<bool>,
 }
 
-/// How many refreshes the present thread leaves to a frame the main thread is
-/// making. What moves goes on past that, from the last frame's plan, so a slow
-/// layout does not stop it.
-const PATIENCE: u32 = 2;
-
 /// What a window's link reads on the present thread.
 struct Shared {
     /// GPUI asked the main thread for a frame, and it is still to be drawn.
     wanted: AtomicBool,
-    /// The refreshes since the main thread began the frame it is making, from
-    /// one; zero while it makes none.
-    refreshes: AtomicU32,
     /// The last tick presented the plan, or the main thread left the next one
     /// to do so: it need not present what moves.
     presented: AtomicBool,
@@ -102,7 +94,6 @@ impl ShaderPresents {
         Self {
             shared: Arc::new(Shared {
                 wanted: AtomicBool::new(true),
-                refreshes: AtomicU32::new(0),
                 presented: AtomicBool::new(false),
                 plan: Mutex::new(None),
                 layer: Layer(layer),
@@ -179,25 +170,20 @@ impl ShaderPresents {
         self.shared.wanted.store(true, Ordering::Relaxed);
     }
 
-    /// The main thread begins a frame, laying it out before it draws.
-    pub(crate) fn begin_frame(&self) {
-        self.shared.refreshes.store(1, Ordering::Relaxed);
-    }
-
     /// The main thread's frame is over. Unless GPUI asked for another
     /// meanwhile (`asked`), the present thread presents what moves until it
     /// does. After a frame GPUI wanted, that is said for the next refresh
     /// already, where the plan can show it: the main thread may look before
     /// the present thread's tick, and would present as well.
     pub(crate) fn end_frame(&self, asked: bool) {
-        self.shared.refreshes.store(0, Ordering::Relaxed);
         if asked {
             return;
         }
-        let drawn = self.shared.wanted.swap(false, Ordering::Relaxed);
-        let runs = self.active.get() && self.cadence.get() != FrameCadence::Idle;
-        if drawn && runs && self.whole.get() {
-            self.shared.presented.store(true, Ordering::Relaxed);
+        if self.shared.wanted.swap(false, Ordering::Relaxed) {
+            let runs = self.active.get() && self.cadence.get() != FrameCadence::Idle;
+            self.shared
+                .presented
+                .store(runs && self.whole.get(), Ordering::Relaxed);
         }
     }
 
@@ -259,7 +245,6 @@ impl ShaderPresents {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *plan = draw();
-        self.shared.refreshes.store(0, Ordering::Relaxed);
         self.planned.set(plan.is_some());
         self.whole
             .set(plan.as_ref().is_some_and(|plan| plan.whole(Instant::now())));
@@ -308,22 +293,13 @@ impl Shared {
         }
     }
 
-    /// Whether the main thread is to draw this refresh: GPUI wants a frame,
-    /// and it is not `PATIENCE` refreshes into making it.
-    fn left_to_window(&self) -> bool {
-        let refreshes = self
-            .refreshes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |refreshes| {
-                (refreshes > 0).then(|| refreshes.saturating_add(1))
-            })
-            .unwrap_or(0);
-        self.wanted.load(Ordering::Relaxed) && refreshes <= PATIENCE
-    }
-
-    /// The plan, unless the main thread holds it. Never waits: the thread is
-    /// shared by every window, so one drawing on the main thread must not
-    /// hold up the rest.
+    /// The plan, unless the main thread holds it or wants the frame. Never
+    /// waits: the thread is shared by every window, so one drawing on the
+    /// main thread must not hold up the rest.
     fn plan(&self) -> Option<MutexGuard<'_, Option<Arc<PresentPlan>>>> {
+        if self.wanted.load(Ordering::Relaxed) {
+            return None;
+        }
         match self.plan.try_lock() {
             Ok(plan) => Some(plan),
             Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
@@ -351,10 +327,6 @@ impl Shared {
         at: Instant,
         next: impl FnOnce(&CAMetalLayer) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
     ) -> Tick {
-        let wanted = self.wanted.load(Ordering::Relaxed);
-        if self.left_to_window() {
-            return Tick::Leave;
-        }
         let Some(plan) = self.plan().map(|plan| plan.clone()) else {
             return Tick::Leave;
         };
@@ -369,9 +341,6 @@ impl Shared {
             let Some(drawable) = next(&self.layer.0) else {
                 return Tick::Draw;
             };
-            if !wanted && self.wanted.load(Ordering::Relaxed) {
-                return Tick::Leave;
-            }
             // Held for the present, so none of an older frame follows it.
             let last = self.plan();
             let Some(last) = last.as_ref().and_then(|last| last.as_ref()) else {
@@ -499,10 +468,10 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
     }
 
     // The refresh after a frame the main thread drew is the present thread's,
-    // whichever of them looks first, and a frame that takes the main thread
-    // several refreshes stops nothing that moves.
+    // whichever of them looks first, unless its link is stopped or the frame
+    // is not one it can present.
     #[test]
-    fn what_moves_goes_on_around_the_frames_the_main_thread_draws() {
+    fn the_refresh_after_a_drawn_frame_is_the_present_threads() {
         let mut renderer =
             crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
         renderer.set_keeps_present_plan(true);
@@ -514,10 +483,10 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
         let uniforms = Arc::new(gpui::ShaderUniforms::new());
         uniforms.present_continuously();
-        let mut frame = |cadence, asked| {
+        let mut frame = |cadence, asked, with_transaction| {
             presents.wake();
-            presents.begin_frame();
             presents.replace_plan(|| {
+                renderer.set_presents_with_transaction(with_transaction);
                 renderer.draw(&scene(&uniforms));
                 renderer.present_plan()
             });
@@ -531,31 +500,20 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         };
 
         presents.start();
-        frame(FrameCadence::EveryRefresh, true);
+        frame(FrameCadence::EveryRefresh, true, false);
         assert!(!presents.presented(), "GPUI wants another frame");
-        frame(FrameCadence::EveryRefresh, false);
+        frame(FrameCadence::EveryRefresh, false, false);
         assert!(presents.presented(), "before the tick that does so");
         assert_eq!(tick(), Tick::Presented);
 
-        presents.wake();
-        assert_eq!(
-            [tick(), tick(), tick()],
-            [Tick::Leave, Tick::Leave, Tick::Leave],
-            "a frame held back by a limit holds back what moves"
-        );
-        presents.begin_frame();
-        assert_eq!(
-            [tick(), tick(), tick(), tick()],
-            [Tick::Leave, Tick::Leave, Tick::Presented, Tick::Presented],
-            "one being laid out does so for two refreshes"
-        );
-        assert!(!presents.presented(), "the frame is still the window's");
-
+        frame(FrameCadence::EveryRefresh, false, true);
+        assert!(!presents.presented(), "a transaction is the window's");
+        frame(FrameCadence::EveryRefresh, false, false);
         presents.stop();
-        frame(FrameCadence::EveryRefresh, false);
+        frame(FrameCadence::EveryRefresh, false, false);
         assert!(!presents.presented(), "a hidden window's link is stopped");
         presents.start();
-        frame(FrameCadence::Idle, false);
+        frame(FrameCadence::Idle, false, false);
         assert!(!presents.presented(), "as is one with nothing moving");
     }
 
