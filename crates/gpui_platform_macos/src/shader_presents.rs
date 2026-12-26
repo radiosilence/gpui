@@ -12,7 +12,7 @@ use dispatch2::{
 };
 use gpui::FrameCadence;
 use gpui_platform_apple::display_link::{
-    CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents,
+    CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents, shown_at,
 };
 use gpui_renderer_metal::PresentPlan;
 use gpui_scheduler::Instant;
@@ -20,7 +20,7 @@ use objc2::{
     rc::Retained,
     runtime::{AnyObject, ProtocolObject, Sel},
 };
-use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -28,7 +28,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 /// A window's presents made on the present thread.
@@ -255,11 +254,7 @@ enum Tick {
 
 impl Shared {
     fn tick(&self, link: &CADisplayLink) {
-        // When the tick's present reaches the screen, on the link's clock.
-        let lead = link.targetTimestamp() - CACurrentMediaTime();
-        let at =
-            Instant::now() + Duration::try_from_secs_f64(lead.clamp(0.0, 0.1)).unwrap_or_default();
-        match self.step(at, CAMetalLayer::nextDrawable) {
+        match self.step(shown_at(link), CAMetalLayer::nextDrawable) {
             Tick::Pause => link.setPaused(true),
             Tick::Draw => self.frame_requests.merge_data(1),
             Tick::Leave | Tick::Presented | Tick::Wait => {}
@@ -343,6 +338,7 @@ impl Shared {
 mod tests {
     use super::*;
     use objc2::Message;
+    use std::time::Duration;
 
     extern "C" fn no_frame(_: *mut c_void) {}
 

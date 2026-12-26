@@ -11,13 +11,13 @@ use objc2_foundation::{
     NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPort, NSRunLoop, NSRunLoopCommonModes,
 };
 pub use objc2_quartz_core::CADisplayLink;
-use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
+use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAFrameRateRangeDefault};
 use std::{
     cell::{Cell, RefCell},
     marker::PhantomData,
     sync::OnceLock,
     thread::ThreadId,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct DisplayLinkTargetIvars {
@@ -353,6 +353,14 @@ impl Drop for DisplayLink {
     }
 }
 
+/// When what is presented in the tick `link` is delivering is expected to
+/// reach the screen. Every thread presenting a window reckons its shaders'
+/// time at this, so that none shows them earlier than the one before it.
+pub fn shown_at(link: &CADisplayLink) -> Instant {
+    let lead = link.targetTimestamp() - CACurrentMediaTime();
+    Instant::now() + Duration::try_from_secs_f64(lead.clamp(0.0, 0.1)).unwrap_or_default()
+}
+
 /// The frame rates a display link is asked for while the windows it serves
 /// want frames at `cadence`: the display's own range for every refresh, and
 /// as often as a paced cadence asks and no more, so that the display can
@@ -492,6 +500,11 @@ impl DisplayLinkFrames {
 
     pub fn did_present(&self) {
         self.demand.presented.set(true);
+    }
+
+    /// When the frame of the tick being delivered is expected to be shown.
+    pub fn shown_at(&self) -> Instant {
+        shown_at(&self.link.borrow().link)
     }
 
     /// Whether an input-triggered draw can present immediately without

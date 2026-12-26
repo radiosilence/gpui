@@ -4105,6 +4105,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        present_at: Some(frames.shown_at()),
         ..Default::default()
     });
     let mut lock = window_state.lock();
