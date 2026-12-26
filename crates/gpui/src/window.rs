@@ -11454,7 +11454,7 @@ mod tests {
         uniforms.present_until(None);
         assert_eq!(frame(false), (1, 0), "the shader is at rest");
         assert_eq!(frame(false), (1, 0), "and the rate still kept");
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         assert_eq!(frame(false), (0, 0));
 
         cx.update_window(window.into(), |_, window, _| window.refresh())
