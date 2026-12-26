@@ -2531,19 +2531,26 @@ impl PresentPlan {
         self.holds(width, height, at)
     }
 
+    /// Whether all that moves in the frame at `at` is on the plan: no layer
+    /// group is to be drawn again, and the frame is not presented with a
+    /// transaction.
+    pub fn whole(&self, at: std::time::Instant) -> bool {
+        !self.with_transaction
+            && !self.groups_moving
+            && !self
+                .group_uniforms
+                .iter()
+                .any(|uniforms| uniforms.is_live(at))
+    }
+
     /// Whether the plan alone can show the present at `at` in a drawable of
     /// `width` by `height`: the layers it holds are still the frame's. Runs
     /// the app's colour source for that present when the layers or the
     /// shaders are drawn in dynamic colours.
     pub fn holds(&self, width: usize, height: usize, at: std::time::Instant) -> bool {
-        if self.with_transaction
-            || width != i32::from(self.viewport.width) as usize
+        if width != i32::from(self.viewport.width) as usize
             || height != i32::from(self.viewport.height) as usize
-            || self.groups_moving
-            || self
-                .group_uniforms
-                .iter()
-                .any(|uniforms| uniforms.is_live(at))
+            || !self.whole(at)
         {
             return false;
         }

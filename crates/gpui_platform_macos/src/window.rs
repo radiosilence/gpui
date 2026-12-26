@@ -4092,6 +4092,9 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     };
     drop(lock);
     frames.begin_frame();
+    if let Some(presents) = &presents {
+        presents.begin_frame();
+    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
@@ -4100,8 +4103,8 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     });
     // Not before the frame is drawn: a tick meanwhile would present the last
     // one again, and take a drawable from this one.
-    if let Some(presents) = presents.filter(|_| !frames.has_pending_wake()) {
-        presents.end_frame();
+    if let Some(presents) = &presents {
+        presents.end_frame(frames.has_pending_wake());
     }
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
@@ -4154,17 +4157,24 @@ fn draw_after_input(this: &AnyObject) {
         return;
     }
     let view_link = view_link.clone();
+    let presents = lock.shader_presents.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
     drop(lock);
     view_link.clear_pending_wake();
+    if let Some(presents) = &presents {
+        presents.begin_frame();
+    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
         present_at: Some(view_link.shown_at()),
         ..Default::default()
     });
+    if let Some(presents) = &presents {
+        presents.end_frame(view_link.has_pending_wake());
+    }
     window_state.lock().request_frame_callback = Some(callback);
     native_views::check_pointer_after_frame(&window_state);
 }
