@@ -40,14 +40,16 @@ pub(crate) struct ShaderPresents {
     active: Cell<bool>,
     /// Whether the last frame left a plan.
     planned: Cell<bool>,
+    /// Whether all that moved in the last frame was on its plan.
+    whole: Cell<bool>,
 }
 
 /// What a window's link reads on the present thread.
 struct Shared {
     /// GPUI asked the main thread for a frame, and it is still to be drawn.
     wanted: AtomicBool,
-    /// The last tick presented the plan, so the main thread need not present
-    /// what moves.
+    /// The last tick presented the plan, or the main thread left the next one
+    /// to do so: it need not present what moves.
     presented: AtomicBool,
     /// The window's last frame drawn with shaders. The main thread holds it
     /// while it draws, so no older frame is presented after a newer one.
@@ -101,6 +103,7 @@ impl ShaderPresents {
             cadence: Cell::new(FrameCadence::Idle),
             active: Cell::new(false),
             planned: Cell::new(false),
+            whole: Cell::new(false),
         }
     }
 
@@ -167,10 +170,21 @@ impl ShaderPresents {
         self.shared.wanted.store(true, Ordering::Relaxed);
     }
 
-    /// The main thread's frame is over, and GPUI asked for no other: until
-    /// it does, the present thread presents what moves.
-    pub(crate) fn end_frame(&self) {
-        self.shared.wanted.store(false, Ordering::Relaxed);
+    /// The main thread's frame is over. Unless GPUI asked for another
+    /// meanwhile (`asked`), the present thread presents what moves until it
+    /// does. After a frame GPUI wanted, that is said for the next refresh
+    /// already, where the plan can show it: the main thread may look before
+    /// the present thread's tick, and would present as well.
+    pub(crate) fn end_frame(&self, asked: bool) {
+        if asked {
+            return;
+        }
+        if self.shared.wanted.swap(false, Ordering::Relaxed) {
+            let runs = self.active.get() && self.cadence.get() != FrameCadence::Idle;
+            self.shared
+                .presented
+                .store(runs && self.whole.get(), Ordering::Relaxed);
+        }
     }
 
     /// How often GPUI wants presents after the frame just drawn: the link
@@ -232,6 +246,8 @@ impl ShaderPresents {
             .unwrap_or_else(PoisonError::into_inner);
         *plan = draw();
         self.planned.set(plan.is_some());
+        self.whole
+            .set(plan.as_ref().is_some_and(|plan| plan.whole(Instant::now())));
         if plan.is_none() {
             self.leave_to_window();
         }
@@ -416,7 +432,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             renderer.present_plan()
         };
         presents.replace_plan(&mut draw);
-        presents.end_frame();
+        presents.end_frame(false);
 
         // `meanwhile` is what the main thread does as the tick waits.
         let tick = |meanwhile: &mut dyn FnMut()| {
@@ -439,14 +455,67 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         );
         assert!(!presents.presented());
         assert_eq!(tick(&mut || presents.wake()), Tick::Leave, "GPUI wants one");
-        presents.end_frame();
+        presents.end_frame(true);
+        assert_eq!(tick(&mut || {}), Tick::Leave, "and another after it");
+        presents.end_frame(false);
         assert_eq!(tick(&mut || {}), Tick::Presented);
         presents.wake();
         assert!(!presents.presented(), "the next refresh is the window's");
-        presents.end_frame();
+        presents.end_frame(false);
+        assert_eq!(tick(&mut || {}), Tick::Presented);
         assert!(presents.presented() && presents.planned());
         presents.replace_plan(|| None);
         assert!(!presents.presented() && !presents.planned());
+    }
+
+    // The refresh after a frame the main thread drew is the present thread's,
+    // whichever of them looks first, unless its link is stopped or the frame
+    // is not one it can present.
+    #[test]
+    fn the_refresh_after_a_drawn_frame_is_the_present_threads() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        uniforms.present_continuously();
+        let mut frame = |cadence, asked, with_transaction| {
+            presents.wake();
+            presents.replace_plan(|| {
+                renderer.set_presents_with_transaction(with_transaction);
+                renderer.draw(&scene(&uniforms));
+                renderer.present_plan()
+            });
+            presents.set_cadence(cadence);
+            presents.end_frame(asked);
+        };
+        let tick = || {
+            presents
+                .shared
+                .step(Instant::now(), CAMetalLayer::nextDrawable)
+        };
+
+        presents.start();
+        frame(FrameCadence::EveryRefresh, true, false);
+        assert!(!presents.presented(), "GPUI wants another frame");
+        frame(FrameCadence::EveryRefresh, false, false);
+        assert!(presents.presented(), "before the tick that does so");
+        assert_eq!(tick(), Tick::Presented);
+
+        frame(FrameCadence::EveryRefresh, false, true);
+        assert!(!presents.presented(), "a transaction is the window's");
+        frame(FrameCadence::EveryRefresh, false, false);
+        presents.stop();
+        frame(FrameCadence::EveryRefresh, false, false);
+        assert!(!presents.presented(), "a hidden window's link is stopped");
+        presents.start();
+        frame(FrameCadence::Idle, false, false);
+        assert!(!presents.presented(), "as is one with nothing moving");
     }
 
     // A tick presents on the present thread only while GPUI wants no frame,
@@ -472,7 +541,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             Tick::Leave,
             "a new window wants its first frame"
         );
-        presents.end_frame();
+        presents.end_frame(false);
         assert_eq!(
             shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Pause,
@@ -515,7 +584,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             Tick::Leave,
             "a frame GPUI wants is the main thread's"
         );
-        presents.end_frame();
+        presents.end_frame(false);
         presents.replace_plan(|| {
             assert_eq!(
                 shared.step(Instant::now(), CAMetalLayer::nextDrawable),
