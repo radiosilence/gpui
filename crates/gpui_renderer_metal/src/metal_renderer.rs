@@ -4408,7 +4408,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             }),
         };
         let bounds = Bounds {
-            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
             size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
         };
         let mut scene = Scene::default();
