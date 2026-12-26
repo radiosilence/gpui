@@ -2223,10 +2223,18 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
+                // Where the platform has shown the shaders at this refresh, a
+                // present for them here, or to keep the display at its rate,
+                // would only take a drawable from the next.
+                let shaders_presented = handle
+                    .update(&mut cx, |_, window, _| {
+                        window.platform_window.shaders_presented()
+                    })
+                    .unwrap_or(false);
                 let should_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || (high_rate_input && !shaders_presented);
                 // A shader whose uniforms changed, or that moves with time,
                 // is presented again with no frame drawn: as often as its
                 // pacing allows, and no more often than the window's frame
@@ -2235,6 +2243,7 @@ impl Window {
                 // those limits, so a shader its callbacks moved is shown now.
                 let shader_present = !should_draw
                     && !should_present
+                    && !shaders_presented
                     && handle
                         .update(&mut cx, |_, window, _| window.wants_shader_present())
                         .unwrap_or(false);
@@ -2281,16 +2290,25 @@ impl Window {
                         .log_err();
                 }
 
-                // A live shader keeps the frames coming, unless the platform
-                // presents shaders itself, as does a present the frame limits
-                // held back. The platform learns how often they are wanted.
+                // A live shader keeps the frames coming, as does a present the
+                // frame limits held back, unless the platform presents shaders
+                // itself: it does so at the cadence it learns here. A layer
+                // group's are drawn again only by the window.
                 let live = handle
                     .update(&mut cx, |_, window, _| {
+                        // Until the rate need not be kept, each refresh is
+                        // looked at again: the shaders may come to rest, and
+                        // the cadence is the frame limits' after.
+                        if high_rate_input && shaders_presented && draw_outcome.is_none() {
+                            window.platform_window.keep_frames();
+                        }
                         let at = window.present_time();
-                        let live = (window.rendered_frame.scene.has_live_shaders(at)
-                            && !window.platform_window.presents_shaders())
+                        let scene = &window.rendered_frame.scene;
+                        let presents_shaders = window.platform_window.presents_shaders();
+                        let live = (scene.has_live_shaders(at) && !presents_shaders)
                             || window.dynamic_colors_live(at)
-                            || shader_present_held;
+                            || (shader_present_held
+                                && !(presents_shaders && !scene.layer_groups_want_present(at)));
                         window
                             .platform_window
                             .set_frame_cadence(window.frame_cadence(
@@ -11395,6 +11413,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_window_leaves_shaders_to_the_platform_that_presented_them(cx: &mut TestAppContext) {
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        uniforms.present_continuously();
+        let window = cx.add_window({
+            let uniforms = uniforms.clone();
+            move |_, _| MovingShader(uniforms)
+        });
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.set_presents_shaders(true);
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        // The presents made, and the frames kept, by a frame after the
+        // platform presented the shaders or did not.
+        let frame = |presented| {
+            let before = (test_window.draw_count(), test_window.kept_frame_count());
+            test_window.set_shaders_presented(presented);
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            (
+                test_window.draw_count() - before.0,
+                test_window.kept_frame_count() - before.1,
+            )
+        };
+
+        assert_eq!(frame(true), (0, 0), "the platform showed the shader");
+        assert_eq!(frame(false), (1, 0), "the platform could not");
+        uniforms.set_present_interval(Duration::from_secs(3600));
+        frame(false);
+        uniforms.set(0, 1.0);
+        assert_eq!(frame(true), (0, 0));
+        assert!(
+            uniforms.wants_present(std::time::Instant::now()),
+            "a write it has yet to show is left to it"
+        );
+        assert_eq!(frame(false), (1, 0));
+        uniforms.set_present_interval(Duration::ZERO);
+
+        // Input keeps the display at its rate for a moment, looked at again
+        // each refresh in case the platform's presents stop.
+        cx.update_window(window.into(), |_, window, cx| {
+            let now = cx.background_executor().now();
+            for _ in 0..60 {
+                window.input_rate_tracker.borrow_mut().record_input(now);
+            }
+        })
+        .unwrap();
+        assert_eq!(frame(true), (0, 1));
+        uniforms.present_until(None);
+        assert_eq!(frame(false), (1, 0), "the shader is at rest");
+        assert_eq!(frame(false), (1, 0), "and the rate still kept");
+        cx.advance_clock(Duration::from_secs(2));
+        assert_eq!(frame(false), (0, 0));
+
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        assert_eq!(frame(true), (1, 0), "a dirty window is drawn");
+    }
+
+    #[gpui::test]
     fn a_paced_shader_presents_a_write_at_once_and_its_motion_at_its_interval(
         cx: &mut TestAppContext,
     ) {
@@ -11524,6 +11601,20 @@ mod tests {
             test_window.frame_cadence(),
             Some(FrameCadence::Paced(limit))
         );
+
+        test_window.set_presents_shaders(true);
+        let wakes = test_window.frame_wake_count();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            (test_window.draw_count(), test_window.frame_wake_count()),
+            (presents, wakes),
+            "or left to a platform presenting shaders at that cadence"
+        );
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::Paced(limit))
+        );
+        test_window.set_presents_shaders(false);
 
         test_window.simulate_frame_request(RequestFrameOptions {
             require_presentation: true,

@@ -344,10 +344,15 @@ impl Scene {
         self.shaders
             .iter()
             .any(|shader| shader.uniforms.wants_present(now))
-            || self
-                .layer_groups
-                .iter()
-                .any(|group| group.wants_shader_present(now))
+            || self.layer_groups_want_present(now)
+    }
+
+    /// [`wants_shader_present`](Self::wants_shader_present) for the shaders in
+    /// layer groups alone.
+    pub(crate) fn layer_groups_want_present(&self, now: gpui_scheduler::Instant) -> bool {
+        self.layer_groups
+            .iter()
+            .any(|group| group.wants_shader_present(now))
     }
 
     /// How long the window may wait for its next present for the shaders on

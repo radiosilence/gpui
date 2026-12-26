@@ -501,7 +501,9 @@ impl ShaderUniforms {
     /// present showed something the shader asked for, as
     /// [`wants_present`](Self::wants_present) would have answered.
     pub fn take_present(&self, now: Instant) -> bool {
-        let changed = self.changed.swap(false, Ordering::Relaxed);
+        // Acquires what was written before the change was marked, so a present
+        // that takes it and then reads the values reads those.
+        let changed = self.changed.swap(false, Ordering::Acquire);
         let moving = self.moving(now);
         let due = moving && self.interval_passed(now);
         let landed = !moving && self.landing.swap(false, Ordering::Relaxed);
@@ -510,6 +512,13 @@ impl ShaderUniforms {
         self.last_present
             .fetch_max(since_epoch(now), Ordering::Relaxed);
         changed || due || landed || colors || colors_landed || self.stale.load(Ordering::Relaxed)
+    }
+
+    /// Asks for the present that took what this shader asked for
+    /// ([`take_present`](Self::take_present)) to be made again, as it could
+    /// not be shown.
+    pub fn present_again(&self) {
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     /// How long the window may wait for its next present for this shader

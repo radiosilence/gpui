@@ -169,6 +169,17 @@ impl TestWindow {
         self.0.lock().presents_shaders = presents;
     }
 
+    /// Makes the window answer [`PlatformWindow::shaders_presented`] with
+    /// `presented`.
+    pub fn set_shaders_presented(&self, presented: bool) {
+        self.0.lock().shaders_presented = presented;
+    }
+
+    /// The number of [`PlatformWindow::keep_frames`] calls so far.
+    pub fn kept_frame_count(&self) -> usize {
+        self.0.lock().kept_frame_count
+    }
+
     /// The cadence the window's last frame asked its platform for, if a
     /// frame has been made.
     pub fn frame_cadence(&self) -> Option<FrameCadence> {

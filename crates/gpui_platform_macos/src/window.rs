@@ -2467,28 +2467,24 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        // The plan is replaced under its lock, so the present thread never
-        // presents an older frame after this one.
-        let mut plan = self.3.as_ref().map(|presents| presents.hold());
-        let drawn = match acquired {
-            Acquired::Drawable(drawable) => {
-                this.renderer.draw_with_drawable(scene, Some(drawable));
-                true
+        let draw = || {
+            match acquired {
+                Acquired::Drawable(drawable) => {
+                    this.renderer.draw_with_drawable(scene, Some(drawable));
+                }
+                Acquired::Synchronous => this.renderer.draw(scene),
+                Acquired::Failed => {
+                    log::error!("failed to retrieve next drawable");
+                    return None;
+                }
+                Acquired::Pending => unreachable!("deferred above"),
             }
-            Acquired::Synchronous => {
-                this.renderer.draw(scene);
-                true
-            }
-            Acquired::Failed => {
-                log::error!("failed to retrieve next drawable");
-                false
-            }
-            Acquired::Pending => unreachable!("deferred above"),
+            this.renderer.present_plan()
         };
-        if let Some(plan) = &mut plan {
-            **plan = drawn.then(|| this.renderer.present_plan()).flatten();
+        match &self.3 {
+            Some(presents) => presents.replace_plan(draw),
+            None => drop(draw()),
         }
-        drop(plan);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
         gpui::DrawOutcome::Presented
@@ -2548,7 +2544,17 @@ impl PlatformWindow for MacWindow {
     }
 
     fn presents_shaders(&self) -> bool {
-        self.3.is_some()
+        self.3.as_ref().is_some_and(|presents| presents.planned())
+    }
+
+    fn shaders_presented(&self) -> bool {
+        self.3.as_ref().is_some_and(|presents| presents.presented())
+    }
+
+    fn keep_frames(&self) {
+        if let Some(view_link) = &self.2 {
+            view_link.did_present();
+        }
     }
 
     fn set_frame_cadence(&self, cadence: gpui::FrameCadence) {
@@ -2558,7 +2564,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn wake_for_present(&self) -> bool {
-        let Some(presents) = &self.3 else {
+        let Some(presents) = self.3.as_ref().filter(|presents| presents.planned()) else {
             return false;
         };
         presents.wake_for_present();
@@ -4086,14 +4092,17 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     };
     drop(lock);
     frames.begin_frame();
-    if let Some(presents) = &presents {
-        presents.begin_frame();
-    }
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        present_at: Some(frames.shown_at()),
         ..Default::default()
     });
+    // Not before the frame is drawn: a tick meanwhile would present the last
+    // one again, and take a drawable from this one.
+    if let Some(presents) = presents.filter(|_| !frames.has_pending_wake()) {
+        presents.end_frame();
+    }
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
     // Acquire at most one frame ahead, and only while GPUI wants another frame.
@@ -4153,6 +4162,7 @@ fn draw_after_input(this: &AnyObject) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
+        present_at: Some(view_link.shown_at()),
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
