@@ -462,6 +462,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         presents.wake();
         assert!(!presents.presented(), "the next refresh is the window's");
         presents.end_frame(false);
+        assert_eq!(tick(&mut || {}), Tick::Presented);
         assert!(presents.presented() && presents.planned());
         presents.replace_plan(|| None);
         assert!(!presents.presented() && !presents.planned());
