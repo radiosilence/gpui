@@ -2588,19 +2588,23 @@ impl PresentPlan {
         }
     }
 
-    /// As `encode`, taking each shader's change as shown once it is
-    /// encoded, as the window's thread takes it when it presents. A failed
-    /// encode leaves the changes for the next present.
+    /// As `encode`, taking each shader's change as shown, as the window's
+    /// thread takes it when it presents: before its uniforms are read, so
+    /// one written meanwhile is left for the next present. A failed encode
+    /// asks for that present.
     fn encode_taken(
         &self,
         texture: &ProtocolObject<dyn MTLTexture>,
         at: std::time::Instant,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_buffer = self.encode(&self.shaders, texture, at)?;
         for shader in &self.shaders {
             shader.uniforms.take_present(at);
         }
-        Ok(command_buffer)
+        self.encode(&self.shaders, texture, at).inspect_err(|_| {
+            for shader in &self.shaders {
+                shader.uniforms.present_again();
+            }
+        })
     }
 
     /// The layers and `shaders`, the frame's, composed into `texture`, the
@@ -4381,6 +4385,57 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             "green after it, with no frame drawn"
         );
         drop(handle);
+    }
+
+    // A write made as a present is encoded, its values read already, is left
+    // for the next present: a shader at rest would otherwise never show it.
+    #[test]
+    fn a_write_during_a_present_is_left_for_the_next() {
+        static UNIFORMS: std::sync::LazyLock<Arc<gpui::ShaderUniforms>> =
+            std::sync::LazyLock::new(Default::default);
+        static PROGRAM: gpui::ShaderProgram = gpui::ShaderProgram {
+            name: "test-plan-written",
+            msl: r#"
+float4 shade(float2 position, float2 size, float time, constant float *u, texture2d<float> image, float4 tile) {
+    return float4(u[0], 0.0, 0.0, 1.0);
+}
+"#,
+            wgsl: "",
+            // Runs once the values are read, as another thread's write would.
+            prepare: Some(&|values, seconds| {
+                UNIFORMS.set(0, values[0] / 2.0);
+                seconds as f32
+            }),
+        };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::PaintShader {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            program: &PROGRAM,
+            uniforms: UNIFORMS.clone(),
+            image: None,
+            group: None,
+            group_inset: Default::default(),
+        });
+        scene.finish();
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer
+            .compose_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)), 1)
+            .unwrap();
+        let plan = renderer.present_plan().expect("a plan");
+        let texture = renderer.layer_texture(16, 16).unwrap();
+        let at = std::time::Instant::now();
+
+        UNIFORMS.set(0, 1.0);
+        plan.encode_taken(&texture, at).unwrap().commit();
+        assert!(UNIFORMS.wants_present(at), "the write is still to be shown");
     }
 
     // A present that fails to encode leaves each shader's change for the

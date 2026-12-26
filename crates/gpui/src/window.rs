@@ -2290,9 +2290,10 @@ impl Window {
                         .log_err();
                 }
 
-                // A live shader keeps the frames coming, unless the platform
-                // presents shaders itself, as does a present the frame limits
-                // held back. The platform learns how often they are wanted.
+                // A live shader keeps the frames coming, as does a present the
+                // frame limits held back, unless the platform presents shaders
+                // itself: it does so at the cadence it learns here. A layer
+                // group's are drawn again only by the window.
                 let live = handle
                     .update(&mut cx, |_, window, _| {
                         // Until the rate need not be kept, each refresh is
@@ -2302,10 +2303,12 @@ impl Window {
                             window.platform_window.keep_frames();
                         }
                         let at = window.present_time();
-                        let live = (window.rendered_frame.scene.has_live_shaders(at)
-                            && !window.platform_window.presents_shaders())
+                        let scene = &window.rendered_frame.scene;
+                        let presents_shaders = window.platform_window.presents_shaders();
+                        let live = (scene.has_live_shaders(at) && !presents_shaders)
                             || window.dynamic_colors_live(at)
-                            || shader_present_held;
+                            || (shader_present_held
+                                && !(presents_shaders && !scene.layer_groups_want_present(at)));
                         window
                             .platform_window
                             .set_frame_cadence(window.frame_cadence(
@@ -11435,11 +11438,17 @@ mod tests {
         };
 
         assert_eq!(frame(true), (0, 0), "the platform showed the shader");
+        assert_eq!(frame(false), (1, 0), "the platform could not");
+        uniforms.set_present_interval(Duration::from_secs(3600));
+        frame(false);
+        uniforms.set(0, 1.0);
+        assert_eq!(frame(true), (0, 0));
         assert!(
             uniforms.wants_present(std::time::Instant::now()),
-            "what it has yet to show is left to it"
+            "a write it has yet to show is left to it"
         );
-        assert_eq!(frame(false), (1, 0), "the platform could not");
+        assert_eq!(frame(false), (1, 0));
+        uniforms.set_present_interval(Duration::ZERO);
 
         // Input keeps the display at its rate for a moment, looked at again
         // each refresh in case the platform's presents stop.
@@ -11592,6 +11601,20 @@ mod tests {
             test_window.frame_cadence(),
             Some(FrameCadence::Paced(limit))
         );
+
+        test_window.set_presents_shaders(true);
+        let wakes = test_window.frame_wake_count();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            (test_window.draw_count(), test_window.frame_wake_count()),
+            (presents, wakes),
+            "or left to a platform presenting shaders at that cadence"
+        );
+        assert_eq!(
+            test_window.frame_cadence(),
+            Some(FrameCadence::Paced(limit))
+        );
+        test_window.set_presents_shaders(false);
 
         test_window.simulate_frame_request(RequestFrameOptions {
             require_presentation: true,

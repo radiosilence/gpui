@@ -353,12 +353,23 @@ impl Drop for DisplayLink {
     }
 }
 
-/// When what is presented in the tick `link` is delivering is expected to
-/// reach the screen. Every thread presenting a window reckons its shaders'
-/// time at this, so that none shows them earlier than the one before it.
+/// When what is presented now is expected to reach the screen: at the
+/// display's next refresh, however seldom `link` ticks. Every thread
+/// presenting a window reckons its shaders' time at this, so that none shows
+/// them earlier than the one before it.
 pub fn shown_at(link: &CADisplayLink) -> Instant {
-    let lead = link.targetTimestamp() - CACurrentMediaTime();
-    Instant::now() + Duration::try_from_secs_f64(lead.clamp(0.0, 0.1)).unwrap_or_default()
+    let since = CACurrentMediaTime() - link.timestamp();
+    Instant::now() + until_refresh(since, link.duration())
+}
+
+/// How long until the display's next refresh, `since` seconds after one of
+/// them, of `refresh` seconds each.
+fn until_refresh(since: f64, refresh: f64) -> Duration {
+    // A link that has not ticked yet knows neither.
+    if !(refresh > 0.0 && refresh < 1.0) {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(refresh - since.max(0.0) % refresh).unwrap_or_default()
 }
 
 /// The frame rates a display link is asked for while the windows it serves
@@ -502,7 +513,7 @@ impl DisplayLinkFrames {
         self.demand.presented.set(true);
     }
 
-    /// When the frame of the tick being delivered is expected to be shown.
+    /// When a frame drawn now is expected to be shown.
     pub fn shown_at(&self) -> Instant {
         shown_at(&self.link.borrow().link)
     }
@@ -546,6 +557,17 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         PresentThread::get().perform(move || sender.send(work()).unwrap());
         receiver.recv().unwrap()
+    }
+
+    #[test]
+    fn a_present_is_shown_at_the_next_refresh() {
+        let after = |since: f64| until_refresh(since, 0.01).as_secs_f64();
+        assert!((after(0.0) - 0.01).abs() < 1e-6);
+        assert!((after(0.004) - 0.006).abs() < 1e-6);
+        assert!((after(-0.001) - 0.01).abs() < 1e-6, "a tick told early");
+        assert!((after(0.093) - 0.007).abs() < 1e-6, "from a paced tick");
+        assert_eq!(until_refresh(5.0, 0.0), Duration::ZERO, "no tick yet");
+        assert_eq!(until_refresh(f64::NAN, f64::NAN), Duration::ZERO);
     }
 
     #[test]
