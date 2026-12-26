@@ -64,6 +64,8 @@ pub(super) struct TestWindowState {
     draw_count: usize,
     frame_cadence: Option<FrameCadence>,
     presents_shaders: bool,
+    shaders_presented: bool,
+    kept_frame_count: usize,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -203,6 +205,8 @@ impl TestWindow {
             draw_count: 0,
             frame_cadence: None,
             presents_shaders: false,
+            shaders_presented: false,
+            kept_frame_count: 0,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -654,6 +658,14 @@ impl PlatformWindow for TestWindow {
 
     fn presents_shaders(&self) -> bool {
         self.0.lock().presents_shaders
+    }
+
+    fn shaders_presented(&self) -> bool {
+        self.0.lock().shaders_presented
+    }
+
+    fn keep_frames(&self) {
+        self.0.lock().kept_frame_count += 1;
     }
 
     fn set_frame_cadence(&self, cadence: FrameCadence) {

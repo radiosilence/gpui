@@ -1181,10 +1181,6 @@ pub struct RequestFrameOptions {
     /// `None` where the platform does not say; the window then takes the
     /// moment it presents.
     pub present_at: Option<Instant>,
-    /// The platform presents the window's moving shaders at this refresh
-    /// itself ([`PlatformWindow::presents_shaders`]): the window presents
-    /// only for what else asks.
-    pub shaders_presented: bool,
 }
 
 /// How often a window wants frames after the one just made, as GPUI tells
@@ -1538,6 +1534,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn presents_shaders(&self) -> bool {
         false
     }
+    /// Whether the platform showed the last frame's moving shaders itself
+    /// ([`Self::presents_shaders`]) at the latest refresh: the window then
+    /// presents only what else asks to be shown.
+    fn shaders_presented(&self) -> bool {
+        false
+    }
+    /// Asks for a frame at the next refresh as a present at this one does,
+    /// where the window made none since the platform had
+    /// ([`Self::shaders_presented`]). Unlike [`Self::schedule_frame`], it
+    /// leaves the next refresh to the platform's own present.
+    fn keep_frames(&self) {}
     /// Whether the platform draws the focused text input's caret, selection
     /// and selection handles itself, from the input handler's geometry, as
     /// iOS's text interaction does: the element then draws only its text.

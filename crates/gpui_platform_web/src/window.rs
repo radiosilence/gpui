@@ -392,7 +392,6 @@ impl WebWindow {
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                         present_at: None,
-                        shaders_presented: false,
                     })
                 },
             );
@@ -468,7 +467,6 @@ impl WebWindowInner {
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                         present_at: None,
-                        shaders_presented: false,
                     })
                 },
             );

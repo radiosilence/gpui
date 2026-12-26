@@ -45,6 +45,9 @@ pub(crate) struct ShaderPresents {
 struct Shared {
     /// GPUI asked the main thread for a frame since its last began.
     wanted: AtomicBool,
+    /// The last tick presented the plan, so the main thread need not present
+    /// what moves.
+    presented: AtomicBool,
     /// The window's last frame drawn with shaders. The main thread holds it
     /// while it draws, so no older frame is presented after a newer one.
     plan: Mutex<Option<Arc<PresentPlan>>>,
@@ -88,6 +91,7 @@ impl ShaderPresents {
         Self {
             shared: Arc::new(Shared {
                 wanted: AtomicBool::new(true),
+                presented: AtomicBool::new(false),
                 plan: Mutex::new(None),
                 layer: Layer(layer),
                 frame_requests,
@@ -107,9 +111,21 @@ impl ShaderPresents {
     /// The window is hidden: its link stops until it is shown again.
     pub(crate) fn stop(&self) {
         self.active.set(false);
+        self.leave_to_window();
         if let Some(link) = self.link.borrow().as_ref() {
             link.set_paused(true);
         }
+    }
+
+    /// Whether the last tick presented what moves.
+    pub(crate) fn presented(&self) -> bool {
+        self.shared.presented.load(Ordering::Relaxed)
+    }
+
+    /// Nothing is presented here until a tick does so again: what moves is
+    /// the main thread's to present.
+    pub(crate) fn leave_to_window(&self) {
+        self.shared.presented.store(false, Ordering::Relaxed);
     }
 
     /// Replaces the link with a new one from `create`, as the view's link is
@@ -173,7 +189,10 @@ impl ShaderPresents {
                 }
                 link.set_paused(false);
             }
-            _ => link.set_paused(true),
+            _ => {
+                self.leave_to_window();
+                link.set_paused(true);
+            }
         }
     }
 
@@ -261,9 +280,21 @@ impl Shared {
         }
     }
 
-    /// Has the plan presented at `at`, into the drawable `next` takes from the
-    /// layer, waiting for one.
+    /// Presents the plan at `at`, if it can, and leaves word for the main
+    /// thread of whether it did. `next` takes a drawable from the layer,
+    /// waiting for one.
     fn step(
+        &self,
+        at: Instant,
+        next: impl FnOnce(&CAMetalLayer) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) -> Tick {
+        let tick = self.present(at, next);
+        self.presented
+            .store(tick == Tick::Presented, Ordering::Relaxed);
+        tick
+    }
+
+    fn present(
         &self,
         at: Instant,
         next: impl FnOnce(&CAMetalLayer) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
@@ -382,15 +413,21 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
                 layer.nextDrawable()
             })
         };
+        assert!(!presents.presented());
         assert_eq!(tick(&mut || {}), Tick::Presented);
+        assert!(presents.presented());
         assert_eq!(
             tick(&mut || *presents.hold() = draw()),
             Tick::Leave,
             "a newer frame was drawn"
         );
+        assert!(!presents.presented());
         assert_eq!(tick(&mut || presents.wake()), Tick::Leave, "GPUI wants one");
         presents.begin_frame();
         assert_eq!(tick(&mut || {}), Tick::Presented);
+        // A frame that could not be drawn leaves no plan to present.
+        presents.leave_to_window();
+        assert!(!presents.presented());
     }
 
     // A tick presents on the present thread only while GPUI wants no frame,

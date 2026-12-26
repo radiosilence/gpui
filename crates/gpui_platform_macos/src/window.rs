@@ -2485,8 +2485,11 @@ impl PlatformWindow for MacWindow {
             }
             Acquired::Pending => unreachable!("deferred above"),
         };
-        if let Some(plan) = &mut plan {
+        if let (Some(plan), Some(presents)) = (&mut plan, &self.3) {
             **plan = drawn.then(|| this.renderer.present_plan()).flatten();
+            if plan.is_none() {
+                presents.leave_to_window();
+            }
         }
         drop(plan);
         drop(this);
@@ -2549,6 +2552,16 @@ impl PlatformWindow for MacWindow {
 
     fn presents_shaders(&self) -> bool {
         self.3.is_some()
+    }
+
+    fn shaders_presented(&self) -> bool {
+        self.3.as_ref().is_some_and(|presents| presents.presented())
+    }
+
+    fn keep_frames(&self) {
+        if let Some(view_link) = &self.2 {
+            view_link.did_present();
+        }
     }
 
     fn set_frame_cadence(&self, cadence: gpui::FrameCadence) {
@@ -4085,9 +4098,6 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     drop(lock);
-    // A tick nobody asked for follows the last present: the present thread
-    // shows what still moves, and asks for a frame when it cannot.
-    let shaders_presented = presents.is_some() && !frames.has_pending_wake();
     frames.begin_frame();
     if let Some(presents) = &presents {
         presents.begin_frame();
@@ -4095,7 +4105,6 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
-        shaders_presented,
         ..Default::default()
     });
     let mut lock = window_state.lock();
