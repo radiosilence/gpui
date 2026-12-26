@@ -117,6 +117,17 @@ fn read_modifiers(native_event: &NSEvent) -> Modifiers {
     }
 }
 
+/// AppKit cancels a gesture that ends before it begins: two fingers that rest
+/// on a trackpad and lift again send `MayBegin`, then `Cancelled`.
+fn touch_phase(phase: NSEventPhase) -> TouchPhase {
+    match phase {
+        NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+        NSEventPhase::Ended => TouchPhase::Ended,
+        NSEventPhase::Cancelled => TouchPhase::Cancelled,
+        _ => TouchPhase::Moved,
+    }
+}
+
 pub(crate) unsafe fn platform_input_from_native(
     native_event: *mut AnyObject,
     window_height: Option<Pixels>,
@@ -250,11 +261,7 @@ pub(crate) unsafe fn platform_input_from_native(
                 }
             }
             NSEventType::Magnify => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
+                let phase = touch_phase(native_event.phase());
 
                 let magnification = native_event.magnification() as f32;
 
@@ -269,11 +276,7 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
+                let phase = touch_phase(native_event.phase());
 
                 let raw_data = point(
                     native_event.scrollingDeltaX() as f32,
@@ -598,5 +601,38 @@ mod tests {
         });
 
         assert_eq!(equivalents, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn trackpad_scroll_phases() {
+        use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit, CGScrollPhase};
+
+        let cases = [
+            (CGScrollPhase::MayBegin, TouchPhase::Started),
+            (CGScrollPhase::Cancelled, TouchPhase::Cancelled),
+            (CGScrollPhase::Began, TouchPhase::Started),
+            (CGScrollPhase::Changed, TouchPhase::Moved),
+            (CGScrollPhase::Ended, TouchPhase::Ended),
+        ];
+        let phases = cases.map(|(phase, _)| {
+            let event =
+                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, 0, 0, 0)
+                    .unwrap();
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::ScrollWheelEventScrollPhase,
+                phase.0.into(),
+            );
+            let event = NSEvent::eventWithCGEvent(&event).unwrap();
+            let native_event = std::ptr::from_ref(&*event).cast::<AnyObject>().cast_mut();
+            // SAFETY: the event is alive for the whole call.
+            let input = unsafe { platform_input_from_native(native_event, Some(px(100.))) };
+            let Some(PlatformInput::Scroll(scroll)) = input else {
+                panic!("expected a scroll, got {input:?}");
+            };
+            scroll.touch_phase
+        });
+
+        assert_eq!(phases, cases.map(|(_, expected)| expected));
     }
 }
