@@ -869,6 +869,7 @@ impl X11Client {
                         signal_at: PlatformFrameSignal::capture(Instant::now),
                         signal_source: FrameRequestSource::NativeCallback,
                         present_at: None,
+                        shaders_presented: false,
                     });
                 }
             }
@@ -2161,6 +2162,7 @@ impl X11ClientState {
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
                                 present_at: None,
+                                shaders_presented: false,
                             });
                             // A few refreshes no one asked for: nothing
                             // to draw. The frame waker restarts the timer.

@@ -18,9 +18,9 @@ use gpui_renderer_metal::PresentPlan;
 use gpui_scheduler::Instant;
 use objc2::{
     rc::Retained,
-    runtime::{AnyObject, Sel},
+    runtime::{AnyObject, ProtocolObject, Sel},
 };
-use objc2_quartz_core::{CACurrentMediaTime, CAMetalLayer};
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -240,33 +240,60 @@ impl Shared {
         let lead = link.targetTimestamp() - CACurrentMediaTime();
         let at =
             Instant::now() + Duration::try_from_secs_f64(lead.clamp(0.0, 0.1)).unwrap_or_default();
-        match self.step(at) {
+        match self.step(at, CAMetalLayer::nextDrawable) {
             Tick::Pause => link.setPaused(true),
             Tick::Draw => self.frame_requests.merge_data(1),
             Tick::Leave | Tick::Presented | Tick::Wait => {}
         }
     }
 
-    /// Never waits for the plan: the thread is shared by every window, so
-    /// one drawing on the main thread must not hold up the rest.
-    fn step(&self, at: Instant) -> Tick {
+    /// The plan, unless the main thread holds it or wants the frame. Never
+    /// waits: the thread is shared by every window, so one drawing on the
+    /// main thread must not hold up the rest.
+    fn plan(&self) -> Option<MutexGuard<'_, Option<Arc<PresentPlan>>>> {
         if self.wanted.load(Ordering::Relaxed) {
-            return Tick::Leave;
+            return None;
         }
-        let plan = match self.plan.try_lock() {
-            Ok(plan) => plan,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Tick::Leave,
+        match self.plan.try_lock() {
+            Ok(plan) => Some(plan),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Has the plan presented at `at`, into the drawable `next` takes from the
+    /// layer, waiting for one.
+    fn step(
+        &self,
+        at: Instant,
+        next: impl FnOnce(&CAMetalLayer) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) -> Tick {
+        let Some(plan) = self.plan().map(|plan| plan.clone()) else {
+            return Tick::Leave;
         };
-        let Some(plan) = plan.as_ref() else {
+        let Some(plan) = plan else {
             return Tick::Pause;
         };
         // Before liveness: a write to a shader at rest is due to be shown,
         // though nothing on the plan is live.
         if plan.moving(at) {
-            return match self.layer.0.nextDrawable() {
-                Some(drawable) if plan.present(&drawable, at) => Tick::Presented,
-                _ => Tick::Draw,
+            // Waited for without the plan: the main thread waits for the plan
+            // with a drawable in hand, which may be the one this waits for.
+            let Some(drawable) = next(&self.layer.0) else {
+                return Tick::Draw;
+            };
+            // Held for the present, so none of an older frame follows it.
+            let last = self.plan();
+            let Some(last) = last.as_ref().and_then(|last| last.as_ref()) else {
+                return Tick::Leave;
+            };
+            // Shown no earlier than now, however long the drawable took.
+            return if !Arc::ptr_eq(last, &plan) {
+                Tick::Leave
+            } else if plan.present(&drawable, at.max(Instant::now())) {
+                Tick::Presented
+            } else {
+                Tick::Draw
             };
         }
         if !plan.live(at) {
@@ -288,47 +315,19 @@ mod tests {
 
     extern "C" fn no_frame(_: *mut c_void) {}
 
-    // A tick presents on the present thread only while GPUI wants no frame,
-    // no frame is being drawn, and the window's last frame has a shader that
-    // moves; it waits while nothing due has changed, stops the link while
-    // nothing moves, and hands the rest to the main thread.
-    #[test]
-    fn a_tick_presents_off_the_main_thread_only_while_only_shaders_move() {
-        static PROGRAM: gpui::ShaderProgram = gpui::ShaderProgram {
-            name: "test-off-main",
-            msl: r#"
+    static PROGRAM: gpui::ShaderProgram = gpui::ShaderProgram {
+        name: "test-off-main",
+        msl: r#"
 float4 shade(float2 position, float2 size, float time, constant float *u, texture2d<float> image, float4 tile) {
     return float4(1.0, 0.0, 0.0, 1.0);
 }
 "#,
-            wgsl: "",
-            prepare: None,
-        };
-        let mut renderer =
-            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
-        renderer.set_keeps_present_plan(true);
-        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
-        let layer = renderer
-            .layer()
-            .expect("a window renderer's layer")
-            .retain();
-        // No link: the test steps the ticks itself.
-        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
-        let shared = presents.shared.clone();
+        wgsl: "",
+        prepare: None,
+    };
 
-        assert_eq!(
-            shared.step(Instant::now()),
-            Tick::Leave,
-            "a new window wants its first frame"
-        );
-        presents.begin_frame();
-        assert_eq!(
-            shared.step(Instant::now()),
-            Tick::Pause,
-            "nothing drawn yet to present"
-        );
-
-        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+    /// A scene of one shader, moved by `uniforms`.
+    fn scene(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::Scene {
         let bounds = gpui::Bounds {
             origin: gpui::point(gpui::ScaledPixels(8.0), gpui::ScaledPixels(8.0)),
             size: gpui::size(gpui::ScaledPixels(16.0), gpui::ScaledPixels(16.0)),
@@ -345,38 +344,119 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             group_inset: Default::default(),
         });
         scene.finish();
+        scene
+    }
+
+    // A tick waiting for a drawable leaves the plan to the main thread, which
+    // draws with a drawable of its own in hand: were each to wait for the
+    // other, both would stand still until the wait for the drawable gave up.
+    // What the main thread did meanwhile is then not drawn over.
+    #[test]
+    fn a_tick_waiting_for_a_drawable_leaves_the_plan_to_the_main_thread() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        uniforms.present_continuously();
+        let mut draw = || {
+            renderer.draw(&scene(&uniforms));
+            renderer.present_plan()
+        };
+        *presents.hold() = draw();
+        presents.begin_frame();
+
+        // `meanwhile` is what the main thread does as the tick waits.
+        let tick = |meanwhile: &mut dyn FnMut()| {
+            presents.shared.step(Instant::now(), |layer| {
+                assert!(
+                    presents.shared.plan.try_lock().is_ok(),
+                    "the main thread waits for the plan"
+                );
+                meanwhile();
+                layer.nextDrawable()
+            })
+        };
+        assert_eq!(tick(&mut || {}), Tick::Presented);
+        assert_eq!(
+            tick(&mut || *presents.hold() = draw()),
+            Tick::Leave,
+            "a newer frame was drawn"
+        );
+        assert_eq!(tick(&mut || presents.wake()), Tick::Leave, "GPUI wants one");
+        presents.begin_frame();
+        assert_eq!(tick(&mut || {}), Tick::Presented);
+    }
+
+    // A tick presents on the present thread only while GPUI wants no frame,
+    // no frame is being drawn, and the window's last frame has a shader that
+    // moves; it waits while nothing due has changed, stops the link while
+    // nothing moves, and hands the rest to the main thread.
+    #[test]
+    fn a_tick_presents_off_the_main_thread_only_while_only_shaders_move() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        // No link: the test steps the ticks itself.
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let shared = presents.shared.clone();
+
+        assert_eq!(
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
+            Tick::Leave,
+            "a new window wants its first frame"
+        );
+        presents.begin_frame();
+        assert_eq!(
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
+            Tick::Pause,
+            "nothing drawn yet to present"
+        );
+
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        let scene = scene(&uniforms);
         {
             let mut plan = presents.hold();
             renderer.draw(&scene);
             *plan = renderer.present_plan();
         }
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Pause,
             "a shader at rest moves nothing"
         );
         uniforms.set(0, 0.5);
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Presented,
             "a write to a shader at rest is presented here"
         );
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Pause,
             "and once shown, it rests again"
         );
 
         uniforms.present_continuously();
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Presented,
             "a moving shader is presented here"
         );
 
         presents.wake();
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Leave,
             "a frame GPUI wants is the main thread's"
         );
@@ -384,26 +464,26 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         {
             let _drawing = presents.hold();
             assert_eq!(
-                shared.step(Instant::now()),
+                shared.step(Instant::now(), CAMetalLayer::nextDrawable),
                 Tick::Leave,
                 "a tick while the window draws leaves it, unwaited"
             );
         }
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Presented,
             "and the next is presented here"
         );
 
         uniforms.set_present_interval(Duration::from_secs(3600));
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Wait,
             "a paced shader short of its interval shows nothing new"
         );
         uniforms.set(0, 1.0);
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Presented,
             "a write to it is presented here at once"
         );
@@ -411,7 +491,7 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         renderer.update_drawable_size(gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(32)));
         uniforms.set(0, 2.0);
         assert_eq!(
-            shared.step(Instant::now()),
+            shared.step(Instant::now(), CAMetalLayer::nextDrawable),
             Tick::Draw,
             "a plan drawn at another size is the main thread's to redraw"
         );

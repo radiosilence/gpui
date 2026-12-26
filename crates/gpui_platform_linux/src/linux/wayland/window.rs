@@ -983,6 +983,7 @@ impl WaylandWindowStatePtr {
             signal_at,
             signal_source,
             present_at: None,
+            shaders_presented: false,
         });
         self.update_ime_enabled();
         drop(callbacks);

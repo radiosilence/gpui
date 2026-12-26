@@ -1695,6 +1695,7 @@ impl WindowsWindowInner {
             signal_at,
             signal_source,
             present_at: None,
+            shaders_presented: false,
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));

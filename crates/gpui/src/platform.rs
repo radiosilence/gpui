@@ -1181,6 +1181,10 @@ pub struct RequestFrameOptions {
     /// `None` where the platform does not say; the window then takes the
     /// moment it presents.
     pub present_at: Option<Instant>,
+    /// The platform presents the window's moving shaders at this refresh
+    /// itself ([`PlatformWindow::presents_shaders`]): the window presents
+    /// only for what else asks.
+    pub shaders_presented: bool,
 }
 
 /// How often a window wants frames after the one just made, as GPUI tells

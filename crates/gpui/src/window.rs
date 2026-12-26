@@ -2222,11 +2222,22 @@ impl Window {
                         .log_err();
                 }
 
+                // A platform presenting the shaders at this refresh shows what
+                // they move, and keeps the display at its rate while one moves
+                // unpaced: a second present here would only wait for its turn.
+                let shaders_presented = request_frame_options.shaders_presented;
+                let rate_kept = shaders_presented
+                    && handle
+                        .update(&mut cx, |_, window, _| {
+                            let scene = &window.rendered_frame.scene;
+                            scene.shader_cadence(window.present_time()) == Some(Duration::ZERO)
+                        })
+                        .unwrap_or(false);
                 let should_draw = invalidator.is_dirty() || force_render;
                 let should_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || (high_rate_input && !rate_kept);
                 // A shader whose uniforms changed, or that moves with time,
                 // is presented again with no frame drawn: as often as its
                 // pacing allows, and no more often than the window's frame
@@ -2235,6 +2246,7 @@ impl Window {
                 // those limits, so a shader its callbacks moved is shown now.
                 let shader_present = !should_draw
                     && !should_present
+                    && !shaders_presented
                     && handle
                         .update(&mut cx, |_, window, _| window.wants_shader_present())
                         .unwrap_or(false);
@@ -11392,6 +11404,49 @@ mod tests {
                 "presents shaders: {presents}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn a_window_leaves_shaders_to_the_platform_presenting_them(cx: &mut TestAppContext) {
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        uniforms.present_continuously();
+        let window = cx.add_window({
+            let uniforms = uniforms.clone();
+            move |_, _| MovingShader(uniforms)
+        });
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.set_presents_shaders(true);
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        let presents = |shaders_presented| {
+            let before = test_window.draw_count();
+            test_window.simulate_frame_request(RequestFrameOptions {
+                shaders_presented,
+                ..Default::default()
+            });
+            test_window.draw_count() - before
+        };
+
+        assert_eq!(presents(true), 0, "the platform shows the shader");
+        assert_eq!(presents(false), 1, "the platform cannot show it");
+
+        // Input keeps the display at its rate for a moment, which the
+        // platform's own presents do while the shader moves unpaced.
+        cx.update_window(window.into(), |_, window, cx| {
+            let now = cx.background_executor().now();
+            for _ in 0..60 {
+                window.input_rate_tracker.borrow_mut().record_input(now);
+            }
+        })
+        .unwrap();
+        assert_eq!(presents(true), 0, "the shader keeps the display's rate");
+        uniforms.set_present_interval(Duration::from_secs(3600));
+        assert_eq!(presents(true), 1, "a paced shader does not");
+
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        assert_eq!(presents(true), 1, "a dirty window is drawn");
     }
 
     #[gpui::test]
