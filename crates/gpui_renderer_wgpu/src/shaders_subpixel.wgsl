@@ -24,7 +24,10 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
     }
 
     var out = SubpixelSpriteFragmentOutput();
-    out.foreground = vec4<f32>(input.color.rgb, 1.0);
+    // The colour blends by the three coverages. What is drawn over a clear texture, as a layer
+    // is, holds one alpha for the pixel: the widest, which no channel passes.
+    let coverage = max(alpha_corrected.r, max(alpha_corrected.g, alpha_corrected.b));
+    out.foreground = vec4<f32>(input.color.rgb, input.color.a * coverage);
     out.alpha = vec4<f32>(input.color.a * alpha_corrected, 1.0);
     return out;
 }

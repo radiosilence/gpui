@@ -243,6 +243,11 @@ impl DynamicColorSet {
         self.0[index / 64] |= 1 << (index % 64);
     }
 
+    /// Whether the set holds entry `index`.
+    pub fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] & 1 << (index % 64) != 0
+    }
+
     /// Whether the set holds no entry.
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|word| *word == 0)
@@ -298,6 +303,7 @@ pub fn changed_dynamic_colors(before: &[f32], after: &[f32]) -> DynamicColorSet 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -366,6 +372,92 @@ mod tests {
         assert_eq!(handle.rgba().g, 1.0);
         assert!(!dynamic_colors_moving(end));
         assert!(!dynamic_color_moving(index, end));
+        TABLE.lock().source = None;
+    }
+
+    struct Colored(Hsla, Arc<crate::ShaderUniforms>);
+
+    impl crate::Render for Colored {
+        fn render(
+            &mut self,
+            _: &mut crate::Window,
+            _: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{ParentElement as _, Styled as _};
+            static PROGRAM: crate::ShaderProgram = crate::ShaderProgram {
+                name: "test-colored",
+                msl: "",
+                wgsl: "",
+                prepare: None,
+            };
+            let uniforms = self.1.clone();
+            crate::div().size_full().bg(self.0).child(
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| window.paint_shader(bounds, &PROGRAM, uniforms),
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    // Whether a colour moves is known only once its source has run, which a
+    // window at rest has nobody to do for it. One that has changed and come
+    // to rest again by the time the window presents is shown all the same.
+    #[crate::test]
+    fn a_window_at_rest_shows_a_colour_that_changed_once_asked(cx: &mut crate::TestAppContext) {
+        use crate::AppContext as _;
+
+        let _serial = serial();
+        let handle = ColorHandle::claim(red()).expect("a free entry");
+        let index = handle.index();
+        let beside = ColorHandle::claim(red()).expect("a free entry");
+        let beside = beside.index();
+        let beside_turned = Arc::new(AtomicBool::new(false));
+        let turn = |green: f32| {
+            let beside_turned = beside_turned.clone();
+            set_color_source(move |_, colors, _| {
+                colors[beside].g = f32::from(beside_turned.load(Ordering::Relaxed));
+                colors[index] = Rgba {
+                    r: 0.0,
+                    g: green,
+                    b: 0.0,
+                    a: 1.0,
+                }
+            });
+        };
+        // Drawn in by the frame, and by a shader on it.
+        for (color, named) in [(handle.hsla(1.0), false), (crate::black(), true)] {
+            let uniforms = Arc::new(crate::ShaderUniforms::new());
+            if named {
+                uniforms.set_color(0, handle.hsla(1.0));
+            }
+            let window = cx.add_window(|_, _| Colored(color, uniforms));
+            let test_window = cx.platform().expect_window(window.into());
+            let presents = |cx: &mut crate::TestAppContext| {
+                let before = test_window.draw_count();
+                // An inactive window's frame limit would hold the present.
+                test_window.simulate_frame_request(crate::RequestFrameOptions {
+                    bypass_inactive_throttling: true,
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+                test_window.draw_count() - before
+            };
+            turn(0.0);
+            while presents(cx) > 0 {}
+            turn(1.0);
+            assert_eq!(presents(cx), 0, "nobody asked");
+            cx.update_window(window.into(), |_, window, _| window.request_present())
+                .unwrap();
+            assert_eq!(presents(cx), 1, "named by a shader: {named}");
+            assert_eq!(presents(cx), 0, "and once");
+            // One that nothing in the window is drawn in is no reason to.
+            beside_turned.store(!named, Ordering::Relaxed);
+            cx.update_window(window.into(), |_, window, _| window.request_present())
+                .unwrap();
+            assert_eq!(presents(cx), 0, "not its own");
+        }
         TABLE.lock().source = None;
     }
 

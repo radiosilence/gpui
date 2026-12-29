@@ -1521,10 +1521,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Wakes the frame source for a present with no frame drawn, as
     /// [`Window::request_present`](crate::Window::request_present) asks once
     /// a shader's uniforms are written: a source keeping a paced cadence
-    /// may serve it at its next paced frame rather than going back to every
-    /// refresh. Returns whether it took the request; otherwise GPUI wakes
-    /// the frame source as for any frame.
-    fn wake_for_present(&self) -> bool {
+    /// may serve it at its next paced frame rather than going back to
+    /// `fastest`, every refresh or as often as the window's frame limits
+    /// allow. Returns whether it took the request; otherwise GPUI wakes the
+    /// frame source as for any frame.
+    fn wake_for_present(&self, _fastest: FrameCadence) -> bool {
         false
     }
     /// Whether the platform presents the last frame's moving shaders itself,

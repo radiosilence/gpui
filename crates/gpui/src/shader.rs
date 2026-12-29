@@ -383,6 +383,15 @@ impl ShaderUniforms {
             })
     }
 
+    /// Whether a block names one of `colors`.
+    fn names_any(&self, colors: &crate::DynamicColorSet) -> bool {
+        self.has_dynamic_colors()
+            && self.colors.iter().any(|entry| {
+                let entry = entry.load(Ordering::Relaxed);
+                entry != 0 && colors.contains(entry as usize - 1)
+            })
+    }
+
     /// The value at `index` as it stands.
     pub fn get(&self, index: usize) -> f32 {
         f32::from_bits(self.values[index].load(Ordering::Relaxed))
@@ -563,7 +572,10 @@ impl ShaderUniforms {
 
     /// The seconds from the origin to `at` and every value, for a present:
     /// never waits on a writer. With the block held, the last present's copy,
-    /// marked stale so the window presents again.
+    /// marked stale so the window presents again. A present for an earlier
+    /// time than the last ([`take_present`](Self::take_present)) shows the
+    /// last's: one made on another thread may have been for a later refresh,
+    /// and have landed a motion this one would show short of its end.
     pub fn presented_at(&self, at: Instant) -> (f64, [f32; SHADER_UNIFORMS]) {
         let mut presented = self.presented.lock();
         let taken = match self.try_read(|| self.take()) {
@@ -589,7 +601,17 @@ impl ShaderUniforms {
                 values[block * 4..block * 4 + 4].copy_from_slice(&[rgba.r, rgba.g, rgba.b, rgba.a]);
             }
         }
-        ((since_epoch(at) - origin) as f64 / 1e9, values)
+        let at = since_epoch(at).max(self.last_present.load(Ordering::Relaxed));
+        ((at - origin) as f64 / 1e9, values)
+    }
+
+    /// Notes that a dynamic colour a block names moves at `now`, or is among
+    /// the `changed`, so that a present shows it even if it has come to rest
+    /// by then.
+    pub(crate) fn note_moving_colors(&self, now: Instant, changed: &crate::DynamicColorSet) {
+        if self.names_any(changed) || self.colors_moving(now) {
+            self.colors_moved.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -726,6 +748,25 @@ mod tests {
         assert!(uniforms.take_present(after), "the present that lands it");
         assert!(!uniforms.take_present(after));
         assert!(!uniforms.is_live(after), "then the window parks");
+    }
+
+    // A present on one thread may be for a later refresh than the next on
+    // another, which would otherwise show a motion the first landed as it was
+    // before its end, with nothing left to land it again.
+    #[test]
+    fn a_present_never_shows_an_earlier_time_than_the_last() {
+        let uniforms = ShaderUniforms::new();
+        let start = Instant::now();
+        uniforms.set_origin(start);
+        let end = start + Duration::from_millis(50);
+        uniforms.present_until(Some(end));
+        let after = end + Duration::from_millis(8);
+        uniforms.take_present(after);
+        let (landed, _) = uniforms.presented_at(after);
+        let before = end - Duration::from_millis(2);
+        uniforms.take_present(before);
+        assert_eq!(uniforms.presented_at(before).0, landed);
+        assert!(!uniforms.is_live(after), "and it stays landed");
     }
 
     #[test]

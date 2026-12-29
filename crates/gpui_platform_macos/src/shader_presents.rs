@@ -12,7 +12,7 @@ use dispatch2::{
 };
 use gpui::FrameCadence;
 use gpui_platform_apple::display_link::{
-    CADisplayLink, PresentThreadLink, frame_rate_range, paces_presents, shown_at,
+    CADisplayLink, PRESENT_PACE, PresentThreadLink, frame_rate_range, paces_presents, shown_at,
 };
 use gpui_renderer_metal::PresentPlan;
 use gpui_scheduler::Instant;
@@ -20,7 +20,7 @@ use objc2::{
     rc::Retained,
     runtime::{AnyObject, ProtocolObject, Sel},
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAFrameRateRange, CAMetalDrawable, CAMetalLayer};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -28,6 +28,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 /// A window's presents made on the present thread.
@@ -36,6 +37,9 @@ pub(crate) struct ShaderPresents {
     link: RefCell<Option<PresentThreadLink>>,
     /// How often GPUI wants presents, as its last frame said.
     cadence: Cell<FrameCadence>,
+    /// The link was sped up past the cadence for a present asked for with no
+    /// frame drawn, since GPUI's last frame.
+    raised: Cell<bool>,
     /// Whether the window is shown, the only time its link runs.
     active: Cell<bool>,
     /// Whether the last frame left a plan.
@@ -55,8 +59,50 @@ struct Shared {
     /// while it draws, so no older frame is presented after a newer one.
     plan: Mutex<Option<Arc<PresentPlan>>>,
     layer: Layer,
+    /// The link's pace since it was sped up for a present asked for with no
+    /// frame drawn. Set and taken on the present thread alone.
+    raised: Mutex<Option<Raised>>,
     /// Asks the main thread for a frame, from any thread.
     frame_requests: DispatchRetained<DispatchSource>,
+}
+
+/// A link sped up from a slow pace, or from rest, for a present asked for with
+/// no frame drawn. Once those are made it keeps the pace of the shaders that
+/// move, which a write may have started, until GPUI's next frame says one.
+struct Raised {
+    /// The pace it was sped up to, the fastest the window's limits allow.
+    fastest: FrameCadence,
+    /// The pace it runs at.
+    pace: FrameCadence,
+    /// When it was sped up, or last presented since.
+    presented: Instant,
+}
+
+impl Raised {
+    fn to(fastest: FrameCadence, at: Instant) -> Self {
+        Self {
+            fastest,
+            pace: fastest,
+            presented: at,
+        }
+    }
+
+    /// The rates to run at from `at`, if they change, where no present has
+    /// been due for `PRESENT_PACE` and the plan's shaders ask for one each
+    /// `interval`.
+    fn settle(&mut self, interval: Duration, at: Instant) -> Option<CAFrameRateRange> {
+        if at.saturating_duration_since(self.presented) < PRESENT_PACE {
+            return None;
+        }
+        let pace = FrameCadence::every(match self.fastest {
+            FrameCadence::Paced(limit) => interval.max(limit),
+            FrameCadence::EveryRefresh | FrameCadence::Idle => interval,
+        });
+        if std::mem::replace(&mut self.pace, pace) == pace {
+            return None;
+        }
+        frame_rate_range(pace)
+    }
 }
 
 struct Layer(Retained<CAMetalLayer>);
@@ -97,10 +143,12 @@ impl ShaderPresents {
                 presented: AtomicBool::new(false),
                 plan: Mutex::new(None),
                 layer: Layer(layer),
+                raised: Mutex::new(None),
                 frame_requests,
             }),
             link: RefCell::new(None),
             cadence: Cell::new(FrameCadence::Idle),
+            raised: Cell::new(false),
             active: Cell::new(false),
             planned: Cell::new(false),
             whole: Cell::new(false),
@@ -193,7 +241,7 @@ impl ShaderPresents {
     /// presents means something moves again.
     pub(crate) fn set_cadence(&self, cadence: FrameCadence) {
         let changed = self.cadence.replace(cadence) != cadence;
-        self.apply_cadence(changed);
+        self.apply_cadence(changed || self.raised.get());
     }
 
     /// Runs the link at the cadence's pace, its rate range set again only
@@ -207,7 +255,12 @@ impl ShaderPresents {
         match frame_rate_range(self.cadence.get()) {
             Some(range) if self.active.get() => {
                 if changed {
-                    link.set_frame_rate_range(range);
+                    self.raised.set(false);
+                    let shared = self.shared.clone();
+                    link.perform(move |link| {
+                        shared.raised().take();
+                        link.setPreferredFrameRateRange(range);
+                    });
                 }
                 link.set_paused(false);
             }
@@ -220,19 +273,27 @@ impl ShaderPresents {
 
     /// A shader asks to be shown with no frame drawn: the link runs, if the
     /// window is shown, and presents it. A quick enough pace is kept; from a
-    /// slow one or from rest the link runs at every refresh, so the present
-    /// is not held back by the last cadence's rate.
-    pub(crate) fn wake_for_present(&self) {
+    /// slow one or from rest the link runs at `fastest`, so the present is
+    /// not held back by the last cadence's rate, and slows by itself after.
+    pub(crate) fn wake_for_present(&self, fastest: FrameCadence) {
         if !self.active.get() {
             return;
         }
+        let link = self.link.borrow();
+        let Some(link) = link.as_ref() else {
+            return;
+        };
         let cadence = self.cadence.get();
-        if paces_presents(cadence) {
-            self.apply_cadence(false);
-        } else {
-            self.cadence.set(FrameCadence::EveryRefresh);
-            self.apply_cadence(cadence != FrameCadence::EveryRefresh);
+        let keeps = cadence == FrameCadence::EveryRefresh || paces_presents(cadence);
+        if !keeps && let Some(range) = frame_rate_range(fastest) {
+            self.raised.set(true);
+            let shared = self.shared.clone();
+            link.perform(move |link| {
+                *shared.raised() = Some(Raised::to(fastest, Instant::now()));
+                link.setPreferredFrameRateRange(range);
+            });
         }
+        link.set_paused(false);
     }
 
     /// Runs `draw` and presents from the plan it leaves. The plan is held
@@ -286,11 +347,39 @@ enum Tick {
 
 impl Shared {
     fn tick(&self, link: &CADisplayLink) {
-        match self.step(shown_at(link), CAMetalLayer::nextDrawable) {
+        let at = shown_at(link);
+        let tick = self.step(at, CAMetalLayer::nextDrawable);
+        if let Some(pace) = self.settle(&tick, at) {
+            link.setPreferredFrameRateRange(pace);
+        }
+        match tick {
             Tick::Pause => link.setPaused(true),
             Tick::Draw => self.frame_requests.merge_data(1),
             Tick::Leave | Tick::Presented | Tick::Wait => {}
         }
+    }
+
+    /// After `tick`, for the present at `at`: the rates the link slows to, if
+    /// it was sped up for presents that are now made.
+    fn settle(&self, tick: &Tick, at: Instant) -> Option<CAFrameRateRange> {
+        let mut raised = self.raised();
+        let raised = raised.as_mut()?;
+        match tick {
+            Tick::Presented => {
+                raised.presented = at;
+                None
+            }
+            Tick::Wait => {
+                let interval = self.plan()?.as_ref()?.shader_cadence(at)?;
+                raised.settle(interval, at)
+            }
+            // The link stops, or the main thread's frame sets the pace.
+            Tick::Pause | Tick::Leave | Tick::Draw => None,
+        }
+    }
+
+    fn raised(&self) -> MutexGuard<'_, Option<Raised>> {
+        self.raised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The plan, unless the main thread holds it or wants the frame. Never
@@ -374,7 +463,6 @@ impl Shared {
 mod tests {
     use super::*;
     use objc2::Message;
-    use std::time::Duration;
 
     extern "C" fn no_frame(_: *mut c_void) {}
 
@@ -389,14 +477,12 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         prepare: None,
     };
 
-    /// A scene of one shader, moved by `uniforms`.
-    fn scene(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::Scene {
+    fn shader(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::PaintShader {
         let bounds = gpui::Bounds {
             origin: gpui::point(gpui::ScaledPixels(8.0), gpui::ScaledPixels(8.0)),
             size: gpui::size(gpui::ScaledPixels(16.0), gpui::ScaledPixels(16.0)),
         };
-        let mut scene = gpui::Scene::default();
-        scene.insert_primitive(gpui::PaintShader {
+        gpui::PaintShader {
             order: 0,
             bounds,
             content_mask: gpui::ContentMask { bounds },
@@ -405,7 +491,13 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             image: None,
             group: None,
             group_inset: Default::default(),
-        });
+        }
+    }
+
+    /// A scene of one shader, moved by `uniforms`.
+    fn scene(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::Scene {
+        let mut scene = gpui::Scene::default();
+        scene.insert_primitive(shader(uniforms));
         scene.finish();
         scene
     }
@@ -516,6 +608,93 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         presents.start();
         frame(FrameCadence::Idle, false, false);
         assert!(!presents.presented(), "as is one with nothing moving");
+    }
+
+    // A write to a shader at rest in a layer group is the main thread's to
+    // show, as it alone draws the group's texture, and it is told of it.
+    #[test]
+    fn a_write_in_a_layer_group_asks_the_main_thread_for_a_frame() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        let mut scene = gpui::Scene::default();
+        scene.push_group();
+        scene.insert_primitive(shader(&uniforms));
+        scene.pop_group(shader(&Default::default()));
+        scene.finish();
+        presents.replace_plan(|| {
+            renderer.draw(&scene);
+            renderer.present_plan()
+        });
+        presents.end_frame(false);
+        let tick = || {
+            presents
+                .shared
+                .step(Instant::now(), CAMetalLayer::nextDrawable)
+        };
+
+        assert_eq!(tick(), Tick::Pause, "all at rest");
+        uniforms.set(0, 0.5);
+        assert_eq!(tick(), Tick::Draw);
+    }
+
+    // A link sped up for a write slows by itself once writes have stopped, and
+    // not between writes that follow each other. It slows to what the shaders
+    // on the plan ask for then, which a write may have set moving, and no
+    // further than the window's limits allow.
+    #[test]
+    fn a_link_sped_up_for_a_write_slows_to_the_shaders_pace_after() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let presents = ShaderPresents::new(CAMetalLayer::new(), std::ptr::null_mut(), no_frame);
+        let shared = &presents.shared;
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let paced = |millis| {
+            let uniforms = Arc::new(gpui::ShaderUniforms::new());
+            uniforms.set_present_interval(Duration::from_millis(millis));
+            uniforms.take_present(start);
+            uniforms
+        };
+        let (slow, quick) = (paced(900), paced(100));
+        slow.present_continuously();
+        let mut scene = gpui::Scene::default();
+        scene.insert_primitive(shader(&slow));
+        scene.insert_primitive(shader(&quick));
+        scene.finish();
+        presents.replace_plan(|| {
+            renderer.draw(&scene);
+            renderer.present_plan()
+        });
+        presents.end_frame(false);
+        let rates = |millis| frame_rate_range(FrameCadence::Paced(Duration::from_millis(millis)));
+        assert_eq!(shared.settle(&Tick::Wait, after(1000)), None, "not sped up");
+
+        *shared.raised() = Some(Raised::to(FrameCadence::EveryRefresh, start));
+        assert_eq!(shared.settle(&Tick::Presented, after(40)), None);
+        assert_eq!(shared.settle(&Tick::Wait, after(48)), None);
+        assert_eq!(shared.settle(&Tick::Presented, after(80)), None);
+        assert_eq!(shared.settle(&Tick::Wait, after(120)), None);
+        assert_eq!(shared.settle(&Tick::Leave, after(140)), None);
+        assert_eq!(shared.settle(&Tick::Wait, after(140)), rates(900));
+        assert_eq!(shared.settle(&Tick::Wait, after(148)), None, "as it is");
+
+        quick.present_until(Some(after(400)));
+        assert_eq!(shared.settle(&Tick::Wait, after(160)), rates(100));
+        *shared.raised() = Some(Raised::to(
+            FrameCadence::Paced(Duration::from_millis(200)),
+            after(200),
+        ));
+        assert_eq!(shared.settle(&Tick::Wait, after(260)), None, "the limit");
     }
 
     // A tick presents on the present thread only while GPUI wants no frame,

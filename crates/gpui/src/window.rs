@@ -1148,6 +1148,15 @@ fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
+/// The colour table as it stands and its generation, read first so that a
+/// change meanwhile is not missed.
+fn dynamic_colors_now() -> (u64, Vec<f32>) {
+    let generation = crate::dynamic_colors_generation();
+    let mut table = Vec::new();
+    crate::dynamic_colors_frame(&mut table);
+    (generation, table)
+}
+
 fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
     platform_window.is_subpixel_rendering_supported()
         && platform_window.background_appearance() == WindowBackgroundAppearance::Opaque
@@ -1312,6 +1321,12 @@ pub struct Window {
     /// Whether the dynamic colours the frame is drawn in were moving at
     /// the last present: the present after they stop lands them.
     dynamic_colors_moved: Cell<bool>,
+    /// [`crate::dynamic_colors_generation`] when a present was last asked
+    /// for, and the colour table then: which colours have changed since.
+    dynamic_colors_asked: RefCell<(u64, Vec<f32>)>,
+    /// The least time the window's frame limits leave between its frames, as
+    /// the latest frame request found them.
+    frame_limit: Rc<Cell<Option<Duration>>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1796,6 +1811,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        let frame_limit = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
             cx.background_executor().now(),
@@ -1963,6 +1979,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            let latest_frame_limit = frame_limit.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2024,21 +2041,6 @@ impl Window {
                 // underclocking, but subject to the same power limits as redraws.
                 let now = cx.background_executor().now();
                 let high_rate_input = input_rate_tracker.borrow().is_high_rate(now);
-                let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
-                let has_demand_besides_animation = invalidator.is_dirty()
-                    || force_render
-                    || has_next_frame_callbacks
-                    || request_frame_options.require_presentation
-                    || needs_present.get()
-                    || high_rate_input;
-                let has_frame_demand =
-                    has_demand_besides_animation || scene_animation_interval.get().is_some();
-
-                // A scene already built but not yet presented (for example,
-                // deferred while waiting for a drawable) bypasses throttling so
-                // it reaches the screen as soon as the platform can present it.
-                let should_throttle =
-                    !request_frame_options.require_presentation && !needs_present.get();
                 let inactive_without_high_rate_input = !request_frame_options
                     .bypass_inactive_throttling
                     && !active.get()
@@ -2057,6 +2059,39 @@ impl Window {
                     thermal_state,
                     power_mode,
                 );
+                latest_frame_limit.set(frame_limit);
+
+                let present_at = request_frame_options
+                    .present_at
+                    .unwrap_or_else(Instant::now);
+                let animation_limited = scene_animation_interval
+                    .get()
+                    .is_some_and(|interval| !interval.is_zero());
+                // Shaders are not held to an animation's limit. Those the
+                // platform is presenting between the window's frames ask
+                // nothing of the window.
+                let shaders_want_frame = animation_limited
+                    && handle
+                        .update(&mut cx, |_, window, _| {
+                            window.shaders_want_frame(present_at.max(window.present_at.get()))
+                        })
+                        .unwrap_or(false);
+                let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
+                let has_demand_besides_animation = invalidator.is_dirty()
+                    || force_render
+                    || has_next_frame_callbacks
+                    || request_frame_options.require_presentation
+                    || needs_present.get()
+                    || high_rate_input
+                    || shaders_want_frame;
+                let has_frame_demand =
+                    has_demand_besides_animation || scene_animation_interval.get().is_some();
+
+                // A scene already built but not yet presented (for example,
+                // deferred while waiting for a drawable) bypasses throttling so
+                // it reaches the screen as soon as the platform can present it.
+                let should_throttle =
+                    !request_frame_options.require_presentation && !needs_present.get();
                 let min_frame_interval = frame_limit.filter(|_| should_throttle);
                 let animation_frame_interval = scene_animation_interval
                     .get()
@@ -2069,7 +2104,7 @@ impl Window {
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
-                    handle
+                    let left_to_platform = handle
                         .update(&mut cx, |_, window, _| {
                             // Animation limits only apply without other demand,
                             // so no input or invalidation waits on them.
@@ -2079,7 +2114,17 @@ impl Window {
                             {
                                 window.window_profiler.record_frame_throttled();
                             }
-                            window.platform_window.schedule_frame();
+                            // Only the animation waits, while the platform
+                            // presents the shaders: asking for a frame would
+                            // take the next refresh from it.
+                            let left_to_platform =
+                                frame_limit.is_none() && window.platform_window.shaders_presented();
+                            if left_to_platform {
+                                window.platform_window.keep_frames();
+                            } else {
+                                window.platform_window.schedule_frame();
+                            }
+                            left_to_platform
                         })
                         .with_context(|| {
                             format!(
@@ -2087,10 +2132,13 @@ impl Window {
                                 handle.window_id()
                             )
                         })
-                        .log_err();
+                        .log_err()
+                        .unwrap_or(false);
                     // The demand is still unserved; platforms that stop
                     // requesting frames for idle windows need a wakeup to retry.
-                    invalidator.wake_platform();
+                    if !left_to_platform {
+                        invalidator.wake_platform();
+                    }
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
@@ -2116,13 +2164,10 @@ impl Window {
                 }
 
                 // Before the next-frame callbacks, so that what they move is
-                // moved to where it should be when this frame is shown.
-                let present_at = request_frame_options
-                    .present_at
-                    .unwrap_or_else(Instant::now);
-                // A frame source that speeds up names a time before the one its
-                // last, slower frame was for: shaders' time holds there rather
-                // than running back.
+                // moved to where it should be when this frame is shown. A frame
+                // source that speeds up names a time before the one its last,
+                // slower frame was for: shaders' time holds there rather than
+                // running back.
                 handle
                     .update(&mut cx, |_, window, _| {
                         window
@@ -2219,7 +2264,7 @@ impl Window {
                 // frame limits held back, unless the platform presents shaders
                 // itself: it does so at the cadence it learns here. A layer
                 // group's are drawn again only by the window.
-                let live = handle
+                let asks_again = handle
                     .update(&mut cx, |_, window, _| {
                         // Until the rate need not be kept, each refresh is
                         // looked at again: the shaders may come to rest, and
@@ -2234,6 +2279,21 @@ impl Window {
                             || window.dynamic_colors_live(at)
                             || (shader_present_held
                                 && !(presents_shaders && !scene.layer_groups_want_present(at)));
+                        // Where the platform presents the shaders, the
+                        // refreshes until a limited animation's next frame are
+                        // its own. The present just made keeps the window's
+                        // coming, to look again.
+                        let animates = match window.scene_animation_interval.get() {
+                            Some(interval) => {
+                                interval.is_zero() || frame_limit.is_some() || !presents_shaders
+                            }
+                            None => false,
+                        };
+                        let asks_again = window.invalidator.is_dirty()
+                            || !window.next_frame_callbacks.borrow().is_empty()
+                            || live
+                            || animates
+                            || window.needs_present.get();
                         window
                             .platform_window
                             .set_frame_cadence(window.frame_cadence(
@@ -2241,15 +2301,10 @@ impl Window {
                                 high_rate_input,
                                 frame_limit,
                             ));
-                        if window.invalidator.is_dirty()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || live
-                            || window.scene_animation_interval.get().is_some()
-                            || window.needs_present.get()
-                        {
+                        if asks_again {
                             window.platform_window.schedule_frame();
                         }
-                        live
+                        asks_again
                     })
                     .with_context(|| {
                         format!(
@@ -2265,12 +2320,7 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw,
                 // presentation was deferred, or animations scheduled next-frame
                 // callbacks), re-arm the frame source explicitly.
-                if invalidator.is_dirty()
-                    || !next_frame_callbacks.borrow().is_empty()
-                    || live
-                    || scene_animation_interval.get().is_some()
-                    || needs_present.get()
-                {
+                if asks_again {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
@@ -2574,6 +2624,8 @@ impl Window {
             needs_present,
             present_at: Cell::new(Instant::now()),
             dynamic_colors_moved: Cell::new(false),
+            dynamic_colors_asked: RefCell::new(dynamic_colors_now()),
+            frame_limit,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -5496,6 +5548,18 @@ impl Window {
             && (scene.dynamic_colors.moving(at) || self.dynamic_colors_moved.get())
     }
 
+    /// Whether the shaders and dynamic colours need a frame of the window's
+    /// at `at`: one asks to be shown, and the platform is not presenting it.
+    fn shaders_want_frame(&self, at: Instant) -> bool {
+        let scene = &self.rendered_frame.scene;
+        self.dynamic_colors_live(at)
+            || if self.platform_window.shaders_presented() {
+                scene.layer_groups_want_present(at)
+            } else {
+                scene.wants_shader_present(at)
+            }
+    }
+
     /// Whether a present now, with no frame drawn, would show something the
     /// frame's shaders or dynamic colours ask to be shown. Takes nothing.
     fn wants_shader_present(&self) -> bool {
@@ -5548,15 +5612,43 @@ impl Window {
         moving || landed
     }
 
+    /// The dynamic colours that have changed since a present was last asked
+    /// for.
+    fn take_changed_dynamic_colors(&self) -> crate::DynamicColorSet {
+        let mut asked = self.dynamic_colors_asked.borrow_mut();
+        if asked.0 == crate::dynamic_colors_generation() {
+            return Default::default();
+        }
+        let before = std::mem::replace(&mut *asked, dynamic_colors_now());
+        crate::changed_dynamic_colors(&before.1, &asked.1)
+    }
+
     /// Asks for a present with no frame drawn, so a shader whose uniforms
     /// changed is shown with them. Wakes a parked window; a hidden or
     /// occluded one stays asleep. While only paced shaders move
     /// ([`ShaderUniforms::set_present_interval`](crate::ShaderUniforms::set_present_interval)),
-    /// the platform may show it at its next paced frame. Callable from the
+    /// the platform may show it at its next paced frame, and the window's
+    /// frame limits hold it as they hold frames. Callable from the
     /// window's thread; a write to a shader's uniforms from another thread
     /// asks for the present its own way, through the window's waker.
+    ///
+    /// Runs the app's colour source ([`set_color_source`](crate::set_color_source)),
+    /// which alone knows whether a dynamic colour has begun to move.
     pub fn request_present(&self) {
-        if !self.platform_window.wake_for_present() {
+        let at = self.present_time();
+        crate::refresh_dynamic_colors(at);
+        let changed = self.take_changed_dynamic_colors();
+        let scene = &self.rendered_frame.scene;
+        scene.note_moving_shader_colors(at, &changed);
+        // Drawn into the frame's layers, which only a frame of the window's
+        // draws again.
+        let layers_change =
+            scene.dynamic_colors.intersects(&changed) || scene.dynamic_colors.moving(at);
+        if layers_change {
+            self.dynamic_colors_moved.set(true);
+        }
+        let fastest = FrameCadence::every(self.frame_limit.get().unwrap_or_default());
+        if layers_change || !self.platform_window.wake_for_present(fastest) {
             self.invalidator.wake_platform();
         }
     }
@@ -11628,6 +11720,67 @@ mod tests {
         assert_eq!(
             test_window.frame_cadence(),
             Some(FrameCadence::EveryRefresh)
+        );
+    }
+
+    /// A limited animation holds the frames it asks for to its limit, and not
+    /// the shaders beside it, whichever of the window and the platform
+    /// presents them.
+    #[gpui::test]
+    fn a_limited_animation_does_not_hold_the_shaders_beside_it(cx: &mut TestAppContext) {
+        let uniforms = std::sync::Arc::new(crate::ShaderUniforms::new());
+        uniforms.present_continuously();
+        let window = cx.add_window({
+            let uniforms = uniforms.clone();
+            move |_, _| MovingShader(uniforms)
+        });
+        let test_window = cx.platform().expect_window(window.into());
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        cx.update_window(window.into(), |_, window, _| {
+            // Long enough that no refresh in the test reaches it.
+            window
+                .scene_animation_interval
+                .set(Some(Duration::from_secs(3600)));
+        })
+        .unwrap();
+        // The presents made, whether a frame was asked for, and the frames
+        // kept, by a frame after the platform presented the shaders or not.
+        let frame = |presented| {
+            let before = (
+                test_window.draw_count(),
+                test_window.frame_wake_count(),
+                test_window.kept_frame_count(),
+            );
+            test_window.set_shaders_presented(presented);
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            (
+                test_window.draw_count() - before.0,
+                test_window.frame_wake_count() > before.1,
+                test_window.kept_frame_count() - before.2,
+            )
+        };
+
+        for _ in 0..2 {
+            assert_eq!(frame(false), (1, true, 0), "the window presents it");
+        }
+        test_window.set_presents_shaders(true);
+        for _ in 0..2 {
+            assert_eq!(
+                frame(true),
+                (0, false, 1),
+                "the platform does, and its next refresh is not taken from it"
+            );
+        }
+        assert_eq!(frame(false), (1, false, 0), "the platform could not");
+
+        uniforms.present_until(None);
+        assert_eq!(frame(false).0, 1, "its last value");
+        assert_eq!(
+            frame(false),
+            (0, true, 0),
+            "with the shader at rest the animation waits as it did"
         );
     }
 

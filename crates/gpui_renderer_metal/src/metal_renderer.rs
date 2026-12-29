@@ -2501,14 +2501,35 @@ impl PresentPlan {
             .any(|shader| shader.uniforms.wants_present(at))
     }
 
-    /// Whether a shader the frame draws, layer groups' included, keeps the
-    /// window's refreshes coming at `at`, paced or not.
+    /// Whether a shader the frame draws keeps the window's refreshes coming
+    /// at `at`, paced or not, or one in a layer group asks for that or to be
+    /// shown.
     pub fn live(&self, at: std::time::Instant) -> bool {
+        self.shaders
+            .iter()
+            .any(|shader| shader.uniforms.is_live(at))
+            || self.groups_changing(at)
+    }
+
+    /// Whether a layer group is to be drawn again at `at`, which only the
+    /// window's thread does: a shader in one moves, or was written.
+    fn groups_changing(&self, at: std::time::Instant) -> bool {
+        self.group_uniforms
+            .iter()
+            .any(|uniforms| uniforms.is_live(at) || uniforms.wants_present(at))
+    }
+
+    /// How long a shader the frame draws lets the window wait for its next
+    /// present at `at`, layer groups' included
+    /// ([`gpui::ShaderUniforms::present_cadence`]): the shortest, and `None`
+    /// while all rest.
+    pub fn shader_cadence(&self, at: std::time::Instant) -> Option<std::time::Duration> {
         self.shaders
             .iter()
             .map(|shader| &shader.uniforms)
             .chain(&self.group_uniforms)
-            .any(|uniforms| uniforms.is_live(at))
+            .filter_map(|uniforms| uniforms.present_cadence(at))
+            .min()
     }
 
     /// Whether the present at `at` into a drawable of `width` by `height`
@@ -2535,12 +2556,7 @@ impl PresentPlan {
     /// group is to be drawn again, and the frame is not presented with a
     /// transaction.
     pub fn whole(&self, at: std::time::Instant) -> bool {
-        !self.with_transaction
-            && !self.groups_moving
-            && !self
-                .group_uniforms
-                .iter()
-                .any(|uniforms| uniforms.is_live(at))
+        !self.with_transaction && !self.groups_moving && !self.groups_changing(at)
     }
 
     /// Whether the plan alone can show the present at `at` in a drawable of
