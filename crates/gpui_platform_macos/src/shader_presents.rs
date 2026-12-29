@@ -662,7 +662,6 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         let paced = |millis| {
             let uniforms = Arc::new(gpui::ShaderUniforms::new());
             uniforms.set_present_interval(Duration::from_millis(millis));
-            uniforms.take_present(start);
             uniforms
         };
         let (slow, quick) = (paced(900), paced(100));
@@ -676,6 +675,9 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             renderer.present_plan()
         });
         presents.end_frame(false);
+        // As the frame's present does, and later the one that shows a write.
+        slow.take_present(start);
+        quick.take_present(start);
         let rates = |millis| frame_rate_range(FrameCadence::Paced(Duration::from_millis(millis)));
         assert_eq!(shared.settle(&Tick::Wait, after(1000)), None, "not sped up");
 
@@ -689,12 +691,53 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         assert_eq!(shared.settle(&Tick::Wait, after(148)), None, "as it is");
 
         quick.present_until(Some(after(400)));
+        quick.take_present(after(150));
         assert_eq!(shared.settle(&Tick::Wait, after(160)), rates(100));
         *shared.raised() = Some(Raised::to(
             FrameCadence::Paced(Duration::from_millis(200)),
             after(200),
         ));
         assert_eq!(shared.settle(&Tick::Wait, after(260)), None, "the limit");
+    }
+
+    // The same from the ticks themselves: one shows the write and takes it, and
+    // the first with nothing due `PRESENT_PACE` after that slows the link.
+    #[test]
+    fn a_link_slows_once_a_write_has_been_shown_for_a_while() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let shared = &presents.shared;
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        uniforms.set_present_interval(Duration::from_secs(60));
+        uniforms.present_continuously();
+        presents.replace_plan(|| {
+            renderer.draw(&scene(&uniforms));
+            renderer.present_plan()
+        });
+        presents.end_frame(false);
+        // As the frame's present does, so only the write is left to show.
+        uniforms.take_present(Instant::now());
+        let tick = |at| {
+            let tick = shared.step(at, CAMetalLayer::nextDrawable);
+            let rates = shared.settle(&tick, at);
+            (tick, rates)
+        };
+
+        let start = Instant::now();
+        *shared.raised() = Some(Raised::to(FrameCadence::EveryRefresh, start));
+        uniforms.set(0, 0.5);
+        assert_eq!(tick(start), (Tick::Presented, None));
+        assert_eq!(tick(start + PRESENT_PACE / 2), (Tick::Wait, None));
+        let slowest = frame_rate_range(FrameCadence::Paced(Duration::from_secs(60)));
+        assert_eq!(tick(start + PRESENT_PACE), (Tick::Wait, slowest));
+        assert_eq!(tick(start + PRESENT_PACE * 2), (Tick::Wait, None));
     }
 
     // A tick presents on the present thread only while GPUI wants no frame,
