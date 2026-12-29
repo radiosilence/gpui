@@ -400,25 +400,17 @@ pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R
 }
 
 /// Scope guard that sets CURRENT_ELEMENT_ARENA for the duration of a draw
-/// operation and tracks the arena's scope depth, so that a nested draw's
-/// `ArenaClearNeeded::clear` is deferred rather than freeing memory the outer
-/// draw still references (see `Arena::clear`).
+/// operation, tracks the arena's scope depth, and clears the arena when the
+/// outermost scope drops (on both normal exit and panic unwind).
 ///
-/// Call [`ElementArenaScope::exit`] with the same arena that was entered to
-/// obtain the [`ArenaClearNeeded`] token the draw now owes; requiring `exit`
-/// makes it impossible to request a clear before the scope has ended. The
-/// scope's teardown — restoring the thread-local and balancing `begin_scope`
-/// with `end_scope` — happens in `Drop`, so the arena's scope depth stays
-/// balanced on every path, including when a panic unwinds a draw before `exit`
-/// is reached. (If teardown lived only in `exit`, such a panic would leave the
-/// scope depth permanently elevated and defer every future clear, leaking
-/// memory unboundedly.)
+/// Clearing in `Drop` ensures no `ArenaBox` allocated in `cx.element_arena`
+/// remains valid once `scope_depth` returns to `0`, preventing escaped
+/// elements from being dereferenced after a draw completes or unwinds.
 pub(crate) struct ElementArenaScope {
-    /// The entered arena: compared against the argument in `exit`, and
-    /// dereferenced in `Drop` to end its scope (see the SAFETY note there).
+    /// The entered arena: dereferenced in `Drop` to end its scope and clear it
+    /// once no enclosing scope remains (see the SAFETY note there).
     entered: *const RefCell<Arena>,
     previous: Option<*const RefCell<Arena>>,
-    exited: bool,
 }
 
 impl ElementArenaScope {
@@ -433,88 +425,21 @@ impl ElementArenaScope {
         Self {
             entered: arena as *const RefCell<Arena>,
             previous,
-            exited: false,
         }
-    }
-
-    /// End the scope: restores the previously-current arena and ends the
-    /// arena's clear-deferral scope. Returns the token for the arena clear the
-    /// draw now owes; producing it here makes it impossible to request a clear
-    /// before the scope has ended (which would be silently deferred forever).
-    ///
-    /// Panics if passed a different arena than was entered: ending the scope
-    /// of the wrong arena would unbalance two arenas' scope depths, allowing
-    /// one of them to clear while a draw still references its memory.
-    pub(crate) fn exit(mut self, arena: &RefCell<Arena>) -> ArenaClearNeeded {
-        assert!(
-            std::ptr::eq(self.entered, arena),
-            "ElementArenaScope::exit called with a different arena than was entered"
-        );
-        self.exited = true;
-        // Teardown (restoring the thread-local and ending the arena's
-        // clear-deferral scope) runs in `Drop`, which fires both here — `self`
-        // is dropped as `exit` returns, before the token reaches the caller —
-        // and when a panic unwinds the draw before `exit` is reached.
-        ArenaClearNeeded::new(arena)
     }
 }
 
 impl Drop for ElementArenaScope {
     fn drop(&mut self) {
-        // Teardown lives here (rather than in `exit`) so it runs exactly once on
-        // every path: `exit` consumes and drops the guard on the normal path,
-        // and unwinding drops it on the panic path. Balancing `begin_scope` here
-        // keeps the arena's scope depth correct even when a draw panics; if this
-        // only happened in `exit`, a panic between `enter` and `exit` would leave
-        // the depth elevated and defer every future clear.
         CURRENT_ELEMENT_ARENA.with(|current| {
             current.set(self.previous);
         });
         // SAFETY: `entered` came from a `&RefCell<Arena>` in `enter`, and the
         // arena (owned by the `App` being drawn) outlives this guard on both the
         // normal and unwinding paths, since the guard is a local of the draw.
-        unsafe { &*self.entered }.borrow_mut().end_scope();
-        if !self.exited && !std::thread::panicking() {
-            debug_assert!(false, "ElementArenaScope dropped without calling exit()");
-            log::error!(
-                "ElementArenaScope dropped without calling exit(); \
-                 the arena clear for this draw was never requested"
-            );
-        }
-    }
-}
-
-/// Returned when the element arena has been used and so must be cleared before the next draw.
-#[must_use]
-pub struct ArenaClearNeeded {
-    /// Identity of the arena that was drawn into. Only ever compared against
-    /// another pointer in `clear`; never dereferenced.
-    arena: *const RefCell<Arena>,
-}
-
-impl ArenaClearNeeded {
-    /// Create a new ArenaClearNeeded token for the App whose arena was drawn
-    /// into. Private: the only way to obtain one is [`ElementArenaScope::exit`].
-    fn new(arena: &RefCell<Arena>) -> Self {
-        Self {
-            arena: arena as *const RefCell<Arena>,
-        }
-    }
-
-    /// Clear the element arena of the App the draw ran against. If an enclosing
-    /// draw is still in progress (this draw was nested inside it), the clear is
-    /// deferred to the enclosing draw's own `ArenaClearNeeded` so that its live
-    /// allocations aren't freed.
-    ///
-    /// Panics if passed a different App than the draw ran against, since
-    /// clearing another App's arena could free memory its draws still
-    /// reference.
-    pub fn clear(self, cx: &mut App) {
-        assert!(
-            std::ptr::eq(self.arena, &*cx.element_arena),
-            "ArenaClearNeeded::clear called with a different App than the draw ran against"
-        );
-        RefCell::borrow_mut(&cx.element_arena).clear();
+        let mut arena = unsafe { &*self.entered }.borrow_mut();
+        arena.end_scope();
+        arena.clear();
     }
 }
 
@@ -2264,10 +2189,10 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
-                                let arena_clear_needed = window.draw(cx);
+                                let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
+                                window.draw_inner(cx);
                                 window.advance_scene_animations(cx);
                                 draw_outcome = Some(window.present());
-                                arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
                                 format!(
@@ -4086,7 +4011,12 @@ impl Window {
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
-    pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+    pub fn draw(&mut self, cx: &mut App) {
+        let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        self.draw_inner(cx);
+    }
+
+    fn draw_inner(&mut self, cx: &mut App) {
         self.frames_drawn += 1;
         cx.drawing_windows += 1;
         // Drain every draw in profiler builds so a previous frame's
@@ -4095,10 +4025,6 @@ impl Window {
         let frame_dirty = self.invalidator.take_frame_dirty();
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_draw();
-
-        // Set up the per-App arena for element allocation during this draw.
-        // This ensures that multiple test Apps have isolated arenas.
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -4283,10 +4209,6 @@ impl Window {
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
         }
-
-        // Exit the scope to obtain the arena-clear token this draw owes; the
-        // scope's teardown itself happens in `ElementArenaScope::drop`.
-        arena_scope.exit(&cx.element_arena)
     }
 
     fn sweep_freed_records(&mut self, prev_root: FrameRecordId) {
@@ -4582,7 +4504,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        window_bounds.right() - tooltip_bounds.size.width,
                     );
                 }
             }
@@ -4594,7 +4516,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        window_bounds.bottom() - tooltip_bounds.size.height,
                     );
                 }
             }
@@ -7244,7 +7166,7 @@ impl Window {
         // are registered during draw, so draw now to make them reflect any
         // focus change the tap just caused.
         if tapped && self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
         // After the tap's press and release, which are dispatched to what
         // the touch hovers.
@@ -7635,7 +7557,7 @@ impl Window {
 
     pub(crate) fn draw_if_dirty(&mut self, cx: &mut App) {
         if self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
     }
 
@@ -8951,7 +8873,7 @@ impl Window {
         f: impl FnOnce(&mut Window, &mut App) -> E,
         cx: &mut App,
     ) -> (E::RequestLayoutState, E::PrepaintState) {
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
@@ -9000,7 +8922,6 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::None);
 
         drop(element);
-        arena_scope.exit(&cx.element_arena).clear(cx);
 
         (request_layout_state, prepaint_state)
     }
@@ -10950,7 +10871,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
     }
 
@@ -10964,7 +10885,7 @@ mod tests {
                 canvas(
                     |_, _, _| {},
                     move |_, _, _, cx| {
-                        cx.update_window(inner.into(), |_, window, cx| window.draw(cx).clear(cx))
+                        cx.update_window(inner.into(), |_, window, cx| window.draw(cx))
                             .expect("draw inner window");
                         marker.set(true);
                     },
@@ -10972,6 +10893,77 @@ mod tests {
             });
         assert!(painted.get());
         assert_eq!(Rc::strong_count(&painted), 1);
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "attempted to dereference an ArenaRef after its Arena was cleared")]
+    fn escaped_element_is_invalidated_when_draw_returns(cx: &mut TestAppContext) {
+        struct StashView {
+            stashed: Rc<RefCell<Option<crate::AnyElement>>>,
+        }
+        impl Render for StashView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                *self.stashed.borrow_mut() = Some(div().into_any_element());
+                Empty
+            }
+        }
+
+        let stashed = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|_, _| StashView {
+            stashed: stashed.clone(),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx);
+        })
+        .unwrap();
+
+        let mut escaped = stashed.borrow_mut().take().expect("element was stashed");
+        let _ = escaped.downcast_mut::<crate::Div>();
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "attempted to dereference an ArenaRef after its Arena was cleared")]
+    fn escaped_element_is_invalidated_when_draw_panics(cx: &mut TestAppContext) {
+        struct PanickingStashView {
+            stashed: Rc<RefCell<Option<crate::AnyElement>>>,
+            should_panic: Cell<bool>,
+        }
+        impl Render for PanickingStashView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                if self.should_panic.get() {
+                    *self.stashed.borrow_mut() = Some(div().into_any_element());
+                    panic!("simulated render panic");
+                }
+                Empty
+            }
+        }
+
+        let stashed = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|_, _| PanickingStashView {
+            stashed: stashed.clone(),
+            should_panic: Cell::new(false),
+        });
+        window
+            .update(cx, |view, _, _| view.should_panic.set(true))
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx);
+            });
+        }));
+        assert!(result.is_err());
+
+        let mut escaped = stashed.borrow_mut().take().expect("element was stashed");
+        let _ = escaped.downcast_mut::<crate::Div>();
     }
 
     #[gpui::test]
@@ -11325,7 +11317,7 @@ mod tests {
         assert!(test_window.simulate_scheduled_frame());
         assert!(!test_window.frame_scheduled());
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
 
         assert!(
@@ -11724,7 +11716,7 @@ mod tests {
 
         let viewport_size = cx
             .update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.viewport_size()
             })
             .unwrap();
@@ -11745,7 +11737,7 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
 
@@ -11760,7 +11752,7 @@ mod tests {
         for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
             cx.simulate_resize(window_size);
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let update = window.last_a11y_tree_update().unwrap();
                 let (_, root) = update
                     .nodes
@@ -11860,7 +11852,7 @@ mod tests {
             .set_start_external_drag_result(platform_result);
 
         let update_result = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseDownEvent {
                     position: point(px(10.), px(10.)),
@@ -11987,7 +11979,7 @@ mod tests {
         let reentry_position = point(px(30.), px(30.));
         let external_paths = || ExternalPaths([successful_path.clone()].into_iter().collect());
         let update_result = cx.update_window(first_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 FileDropEvent::Entered {
                     position: reentry_position,
@@ -12011,7 +12003,7 @@ mod tests {
         );
 
         let update_result = cx.update_window(second_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
@@ -12229,7 +12221,7 @@ mod tests {
         let position = point(px(30.), px(30.));
 
         let update_result = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
@@ -13332,7 +13324,7 @@ mod tests {
             cx.platform()
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }
@@ -13709,7 +13701,7 @@ mod tests {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     window.rendered_frame.scene.quads.len(),
                     usize::from(!hidden)
@@ -13761,7 +13753,7 @@ mod tests {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     window.rendered_frame.scene.quads.len(),
                     1 + usize::from(background)
@@ -13803,7 +13795,7 @@ mod tests {
         let window = cx.add_window(|_, cx| RetryRoot(cx.new(|_| CachedControl)));
         cx.update_window(window.into(), |_, window, cx| {
             for _ in 0..2 {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.scene.quads.len(), 1);
                 assert_eq!(window.rendered_frame.window_control_hitboxes.len(), 1);
             }
@@ -14037,7 +14029,7 @@ mod tests {
             for _ in 0..3 {
                 let (alpha, renders, requested_frames) = cx
                     .update_window(window.into(), |_, window, cx| {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                         let quads = &window.rendered_frame.scene.quads;
                         assert_eq!(quads.len(), 1);
                         let alpha = quads.first().expect("child quad").background.solid.a;
@@ -14149,7 +14141,7 @@ mod tests {
                 .update(cx, |_, _, cx| cx.notify())
                 .expect("invalidate the root");
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     button.read(cx).renders,
                     initial_renders,
@@ -14201,7 +14193,7 @@ mod tests {
                 })
                 .expect("update root");
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let quads = &window.rendered_frame.scene.quads;
                 assert_eq!(quads.len(), 1);
                 px(quads.first().expect("child quad").bounds.size.width.0 / window.scale_factor())
@@ -14254,7 +14246,7 @@ mod tests {
 
         let update_result = cx.update_window(window.into(), |_, window, cx| {
             window.active.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseMoveEvent {
                     position: handle_position,
@@ -14288,7 +14280,7 @@ mod tests {
                 CursorStyle::ResizeColumn
             );
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseUpEvent {
                     position: drag_position,
@@ -14298,7 +14290,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         assert!(
             update_result.is_ok(),
@@ -14633,7 +14625,7 @@ mod tests {
         let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 8, 8));
         let image_id = image.id;
         let (view, ref mut cx) = cx.add_window_view(|_, _| ShaderImageView(Some(image.clone())));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         cx.update(|_, cx| cx.drop_image(image.clone(), None));
@@ -14643,7 +14635,7 @@ mod tests {
             view.0 = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
 
@@ -14826,7 +14818,7 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(child.read(cx).renders, 2, "both copies render once");
             assert_eq!(sibling.read(cx).renders, 1);
         })
@@ -14835,7 +14827,7 @@ mod tests {
         // Notifying the root replays every cache without re-rendering any copy.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(child.read(cx).renders, 2, "root notify replays both caches");
             assert_eq!(sibling.read(cx).renders, 1);
         })
@@ -14845,7 +14837,7 @@ mod tests {
         // unrelated sibling stays cached.
         cx.update(|cx| child.update(cx, |_, cx| cx.notify()));
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 child.read(cx).renders,
                 4,
@@ -15027,7 +15019,7 @@ mod tests {
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         let initial_count =
             cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len());
@@ -15073,6 +15065,48 @@ mod tests {
             1
         );
     }
+
+    #[gpui::test]
+    fn tooltip_that_fits_on_neither_side_of_the_pointer_stays_against_the_far_edge(
+        cx: &mut TestAppContext,
+    ) {
+        for (tooltip_size, expected_origin) in [
+            // Fits after the pointer.
+            (size(px(100.), px(100.)), point(px(251.), px(151.))),
+            // Fits in the window, but on neither side of the pointer.
+            (size(px(400.), px(300.)), point(px(200.), px(100.))),
+            // Larger than the window.
+            (size(px(700.), px(500.)), point(px(0.), px(0.))),
+        ] {
+            let (_, mut cx) = cx.add_window_view(|_, _| {
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .id("hover-target")
+                        .size_full()
+                        .tooltip(move |_, cx| {
+                            fn_view(cx, move |_, _| {
+                                div()
+                                    .w(tooltip_size.width)
+                                    .h(tooltip_size.height)
+                                    .into_any_element()
+                            })
+                            .into()
+                        })
+                        .into_any_element()
+                }))
+            });
+            cx.simulate_resize(size(px(600.), px(400.)));
+            cx.run_until_parked();
+            cx.simulate_mouse_move(point(px(250.), px(150.)), None, crate::Modifiers::default());
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert_eq!(
+                cx.update(|window, _| window.tooltip_bounds.as_ref().unwrap().bounds),
+                Bounds::new(expected_origin, tooltip_size)
+            );
+        }
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
@@ -15100,7 +15134,7 @@ mod inspector_tests {
                 let root = root.downcast::<InspectorTestRoot>().expect("test root");
                 let child_widths = root.read(cx).child.read(cx).child_widths.clone();
                 window.toggle_inspector(cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(child_widths.borrow().as_slice(), &[px(10.); 3]);
                 let path = window
                     .rendered_frame
@@ -15154,7 +15188,7 @@ mod inspector_tests {
                         .active_element_id(),
                     Some(&selected_id)
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.with_inspector_state::<DivInspectorState, _>(
                     Some(&selected_id),
                     cx,
@@ -15168,7 +15202,7 @@ mod inspector_tests {
                     },
                 );
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     child_widths.borrow().as_slice(),
                     &[px(10.), px(25.), px(10.)]
@@ -15198,7 +15232,7 @@ mod inspector_tests {
         let window = cx.add_window(|_, _| NestedLayers);
         cx.update_window(window.into(), |_, window, cx| {
             window.toggle_inspector(cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let position = point(px(25.), px(25.));
             window.dispatch_mouse_move(position, cx);
             for (pages, expected_depth) in [(1., 1.), (1., 2.), (-1., 1.)] {
@@ -15251,8 +15285,8 @@ mod inspector_tests {
 
     fn assert_closed_inspector(window: AnyWindowHandle, cx: &mut TestAppContext) {
         cx.update_window(window, |root, window, cx| {
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
+            window.draw(cx);
             let root = root.downcast::<InspectorTestRoot>().expect("test root");
             assert_eq!(
                 root.read(cx)

@@ -5,7 +5,7 @@ use calloop::{
 };
 use gpui_util::ResultExt;
 
-use std::{mem::MaybeUninit, thread, time::Duration};
+use std::{thread, time::Duration};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
@@ -160,7 +160,14 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 }
 
+// libc does not expose pthread_setschedparam on illumos.
+#[cfg(target_os = "illumos")]
+fn set_high_thread_priority() {}
+
+#[cfg(not(target_os = "illumos"))]
 fn set_high_thread_priority() {
+    use std::mem::MaybeUninit;
+
     // SAFETY: All sched_param members are valid when initialized to zero.
     let mut param = unsafe { MaybeUninit::<libc::sched_param>::zeroed().assume_init() };
     param.sched_priority = 65;

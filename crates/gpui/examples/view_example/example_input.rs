@@ -72,7 +72,16 @@ impl gpui::View for Input {
         // own (string-derived) identity so it persists and never collides.
         let editor = match self.source {
             Source::Value(value) => {
-                window.use_state(cx, move |window, cx| Editor::over(value, window, cx))
+                // `use_state` notifies this view, identified by the string, whenever its
+                // state notifies. The editor also observes the string, so storing it
+                // directly would make the two notify each other forever. Store a handle
+                // to the editor instead: the handle itself never changes.
+                window
+                    .use_state(cx, |window, cx| {
+                        cx.new(|cx| Editor::over(value, window, cx))
+                    })
+                    .read(cx)
+                    .clone()
             }
             Source::Editor(editor) => editor,
         };

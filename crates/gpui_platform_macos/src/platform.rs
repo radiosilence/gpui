@@ -958,6 +958,12 @@ impl Platform for MacPlatform {
                     _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
                     return;
                 };
+                if let Some(url) = options
+                    .starting_directory
+                    .and_then(NSURL::from_directory_path)
+                {
+                    panel.setDirectoryURL(Some(&url));
+                }
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);

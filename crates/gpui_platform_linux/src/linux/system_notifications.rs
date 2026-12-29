@@ -43,16 +43,20 @@ impl SystemNotificationState {
         app_name: Option<&str>,
         notification: SystemNotification,
     ) {
-        let (built, action_ids) = build_notification(app_id, app_name, &notification);
+        let (mut built, action_ids) = build_notification(app_id, app_name, &notification);
 
         let sender = self.response_sender.clone();
         let tag = notification.tag;
+        let body = notification.body;
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
         executor
             .dedicated()
             .name("system-notification")
             .spawn(move |_| async move {
+                if body.contains(['&', '<', '>']) && server_reads_markup() {
+                    built.body(&escape_markup(&body));
+                }
                 match built.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     let action_id = match action {
@@ -137,6 +141,26 @@ fn build_notification(
     (builder.finalize(), action_ids)
 }
 
+fn server_reads_markup() -> bool {
+    match notify_rust::get_capabilities() {
+        Ok(capabilities) => capabilities
+            .iter()
+            .any(|capability| capability == "body-markup"),
+        Err(error) => {
+            // Showing `&lt;` is better than losing the text after a `<`.
+            log::warn!("failed to read the notification server's capabilities: {error}");
+            true
+        }
+    }
+}
+
+fn escape_markup(text: &str) -> String {
+    // `&` first, or it would escape the other two again.
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn response_action_id(
     transport_id: &str,
     action_ids: &FxHashMap<String, SharedString>,
@@ -169,6 +193,14 @@ mod tests {
             Some(Some("__closed".into()))
         );
         assert_eq!(response_action_id("unknown", &action_ids), None);
+    }
+
+    #[test]
+    fn escaped_text_reads_as_written() {
+        assert_eq!(
+            escape_markup("a < b & c > d, Tom &amp; Jerry"),
+            "a &lt; b &amp; c &gt; d, Tom &amp;amp; Jerry"
+        );
     }
 
     #[test]

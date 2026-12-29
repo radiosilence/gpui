@@ -1,5 +1,5 @@
 use super::{CallbackSlot, forwarding, platform::IosPlatformState, window::IosWindowState};
-use gpui::{AppLifecyclePhase, FrameCadence, WindowVisibility};
+use gpui::{AnyWindowHandle, AppLifecyclePhase, FrameCadence, WindowVisibility};
 use gpui_platform_apple::{display_link::frame_rate_range, main_thread_marker};
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
@@ -48,8 +48,10 @@ pub(super) struct IosApplicationState {
     /// Ticks in a row in which no window presented, asked for a frame, or
     /// wanted frames at a cadence.
     idle_ticks: Cell<u32>,
-    /// The frame rates the link was last asked for; `None` for the range it
-    /// was made with.
+    /// The frame rates the link is asked for while a window wants every
+    /// refresh: the full rate of the scene's screen.
+    full_frame_rate: Cell<Option<CAFrameRateRange>>,
+    /// The frame rates the link was last asked for.
     frame_rate: Cell<Option<CAFrameRateRange>>,
 }
 
@@ -103,12 +105,16 @@ impl IosApplicationState {
         }
     }
 
-    /// Takes a new link, made paused, for the scene that just connected.
-    fn attach_display_link(&self, display_link: Retained<CADisplayLink>) {
+    /// Takes a new link, made paused, for the scene that just connected,
+    /// whose screen refreshes at most `screen_maximum` times a second.
+    fn attach_display_link(&self, display_link: Retained<CADisplayLink>, screen_maximum: f32) {
         self.stop_display_link();
+        let full_rate = preferred_frame_rate_range(screen_maximum);
+        display_link.setPreferredFrameRateRange(full_rate);
         *self.display_link.borrow_mut() = Some(display_link);
         self.link_paused.set(true);
-        self.frame_rate.set(None);
+        self.full_frame_rate.set(Some(full_rate));
+        self.frame_rate.set(Some(full_rate));
     }
 
     fn stop_display_link(&self) {
@@ -148,13 +154,13 @@ impl IosApplicationState {
             .fold(FrameCadence::Idle, |cadence, window| {
                 cadence.faster(window.frame_cadence())
             });
-        if let Some(range) = frame_rate_range(cadence) {
-            let current = self
-                .frame_rate
-                .get()
-                .or_else(|| frame_rate_range(FrameCadence::EveryRefresh));
+        let range = match cadence {
+            FrameCadence::EveryRefresh => self.full_frame_rate.get(),
+            cadence => frame_rate_range(cadence),
+        };
+        if let Some(range) = range {
             let display_link = self.display_link.borrow().clone();
-            if current != Some(range)
+            if self.frame_rate.get() != Some(range)
                 && let Some(display_link) = display_link
             {
                 display_link.setPreferredFrameRateRange(range);
@@ -220,6 +226,15 @@ impl IosApplicationState {
         self.windows
             .borrow_mut()
             .retain(|entry| !entry.ptr_eq(&window));
+    }
+
+    pub(super) fn active_window(&self) -> Option<AnyWindowHandle> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|window| window.is_key_window())
+            .map(|window| window.handle())
     }
 
     pub(super) fn with_windows(&self, mut callback: impl FnMut(&IosWindowState)) {
@@ -484,7 +499,10 @@ define_class!(
                 );
                 display_link
             };
-            application.attach_display_link(display_link);
+            application.attach_display_link(
+                display_link,
+                scene.screen().maximumFramesPerSecond() as f32,
+            );
         }
 
         #[unsafe(method(sceneDidDisconnect:))]
@@ -542,6 +560,14 @@ define_class!(
         }
     }
 );
+
+/// Asks for the screen's full rate. Without a range, iOS runs a display link at 60 Hz on
+/// 120 Hz iPhones, even if the app's `Info.plist` sets `CADisableMinimumFrameDurationOnPhone`.
+fn preferred_frame_rate_range(screen_maximum: f32) -> CAFrameRateRange {
+    // Apple recommends 80 to 120 Hz for content that needs the full rate of a 120 Hz screen.
+    let minimum = screen_maximum.min(80.);
+    CAFrameRateRange::new(minimum, screen_maximum, screen_maximum)
+}
 
 impl SceneDelegate {
     fn platform_for_scene(&self, scene: &UIScene) -> Option<Rc<IosPlatformState>> {
@@ -602,8 +628,12 @@ mod tests {
         // its selector, which the target answers anyway.
         let display_link =
             unsafe { CADisplayLink::displayLinkWithTarget_selector(&target, sel!(description)) };
-        state.attach_display_link(display_link.clone());
+        state.attach_display_link(display_link.clone(), 120.);
         assert!(display_link.isPaused());
+        assert_eq!(
+            display_link.preferredFrameRateRange(),
+            preferred_frame_rate_range(120.)
+        );
 
         state.wake_display_link();
         assert!(
@@ -653,6 +683,18 @@ mod tests {
             "nothing unpauses the link in the background"
         );
         state.stop_display_link();
+    }
+
+    #[test]
+    fn display_link_prefers_the_screens_full_rate() {
+        assert_eq!(
+            preferred_frame_rate_range(120.),
+            CAFrameRateRange::new(80., 120., 120.)
+        );
+        assert_eq!(
+            preferred_frame_rate_range(60.),
+            CAFrameRateRange::new(60., 60., 60.)
+        );
     }
 
     #[test]

@@ -17,3 +17,8 @@ test-group = "windows-desktop"
 platform = "cfg(target_os = \"macos\")"
 filter = "(package(=gpui_platform) | package(=gpui_platform_macos)) & (binary(=lifecycle) | binary(=native) | binary(=visual))"
 test-group = "macos-frames"
+
+# trybuild compiles GPUI again in its own target directory.
+[[profile.default.overrides]]
+filter = "binary_id(gpui-macros::ui)"
+slow-timeout = { period = "60s", terminate-after = 15 }

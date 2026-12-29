@@ -570,10 +570,27 @@ fn paint_line(
                         active = range;
 
                         if let Some(style_run) = style_run {
+                            // Resolve decoration colors against the run's text color
+                            // before comparing, so that an inherited color (`None`)
+                            // matches an explicit color that resolves to the same value.
+                            let resolved_underline =
+                                style_run.underline.map(|underline| UnderlineStyle {
+                                    color: Some(underline.color.unwrap_or(style_run.color)),
+                                    thickness: underline.thickness,
+                                    wavy: underline.wavy,
+                                });
+                            let resolved_strikethrough =
+                                style_run
+                                    .strikethrough
+                                    .map(|strikethrough| StrikethroughStyle {
+                                        color: Some(strikethrough.color.unwrap_or(style_run.color)),
+                                        thickness: strikethrough.thickness,
+                                    });
+
                             if let Some((_, underline_style, underline_range)) =
                                 &mut current_underline
                             {
-                                if style_run.underline.as_ref() != Some(underline_style)
+                                if resolved_underline.as_ref() != Some(underline_style)
                                     || active.start > underline_range.end
                                     || active.end < underline_range.start
                                 {
@@ -583,32 +600,20 @@ fn paint_line(
                                     underline_range.end = underline_range.end.max(active.end);
                                 }
                             }
-                            if let Some(run_underline) = style_run.underline.as_ref() {
+                            if let Some(resolved) = resolved_underline {
                                 current_underline.get_or_insert((
                                     glyph_x,
-                                    UnderlineStyle {
-                                        color: Some(run_underline.color.unwrap_or(style_run.color)),
-                                        thickness: run_underline.thickness,
-                                        wavy: run_underline.wavy,
-                                    },
+                                    resolved,
                                     active.clone(),
                                 ));
                             }
                             if let Some((_, strikethrough_style)) = &mut current_strikethrough
-                                && style_run.strikethrough.as_ref() != Some(strikethrough_style)
+                                && resolved_strikethrough.as_ref() != Some(strikethrough_style)
                             {
                                 finished_strikethrough = current_strikethrough.take();
                             }
-                            if let Some(run_strikethrough) = style_run.strikethrough.as_ref() {
-                                current_strikethrough.get_or_insert((
-                                    glyph_x,
-                                    StrikethroughStyle {
-                                        color: Some(
-                                            run_strikethrough.color.unwrap_or(style_run.color),
-                                        ),
-                                        thickness: run_strikethrough.thickness,
-                                    },
-                                ));
+                            if let Some(resolved) = resolved_strikethrough {
+                                current_strikethrough.get_or_insert((glyph_x, resolved));
                             }
 
                             color = style_run.color;
@@ -1268,6 +1273,272 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_underline_coalesces_adjacent_runs_with_resolved_color(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let origin = point(px(0.), px(0.));
+            let line_height = px(20.);
+            let text_color = hsla(0.5, 1., 0.5, 1.);
+            let other_color = hsla(0.8, 1., 0.5, 1.);
+            let inherited_underline = UnderlineStyle {
+                thickness: px(1.),
+                color: None,
+                wavy: false,
+            };
+
+            // Case 1: Adjacent runs with `color: None` underline and the same
+            // `style_run.color`, differing only in `background_color`.
+            // The resolved underline color is the same, so they should coalesce.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: Some(black()),
+                        underline: Some(inherited_underline),
+                        strikethrough: None,
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: Some(inherited_underline),
+                        strikethrough: None,
+                    },
+                ],
+                false,
+                window,
+            );
+            let mut ranges = Vec::new();
+            window.clear_painted_scene();
+            line.paint_with_underline_handler(
+                origin,
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+                |range, _, _, _, _| ranges.push(range),
+            )
+            .unwrap();
+            assert_eq!(
+                ranges,
+                [0..6],
+                "adjacent runs with inherited underline color and same text color should coalesce"
+            );
+
+            // Case 2: `color: None` followed by explicit `color: Some(same_color)`.
+            // Both resolve to the same effective color, so they should coalesce.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            color: None,
+                            ..inherited_underline
+                        }),
+                        strikethrough: None,
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            color: Some(text_color),
+                            ..inherited_underline
+                        }),
+                        strikethrough: None,
+                    },
+                ],
+                false,
+                window,
+            );
+            let mut ranges = Vec::new();
+            window.clear_painted_scene();
+            line.paint_with_underline_handler(
+                origin,
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+                |range, _, _, _, _| ranges.push(range),
+            )
+            .unwrap();
+            assert_eq!(
+                ranges,
+                [0..6],
+                "underline color: None and Some(same_color) should coalesce"
+            );
+
+            // Case 3: `color: None` underline with different `style_run.color`.
+            // The resolved colors differ, so they should split.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: Some(inherited_underline),
+                        strikethrough: None,
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: other_color,
+                        background_color: None,
+                        underline: Some(inherited_underline),
+                        strikethrough: None,
+                    },
+                ],
+                false,
+                window,
+            );
+            let mut ranges = Vec::new();
+            window.clear_painted_scene();
+            line.paint_with_underline_handler(
+                origin,
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+                |range, _, _, _, _| ranges.push(range),
+            )
+            .unwrap();
+            assert_eq!(
+                ranges,
+                [0..3, 3..6],
+                "adjacent runs with different effective underline colors should split"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_strikethrough_coalesces_adjacent_runs_with_resolved_color(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let origin = point(px(0.), px(0.));
+            let line_height = px(20.);
+            let text_color = hsla(0.5, 1., 0.5, 1.);
+            let other_color = hsla(0.8, 1., 0.5, 1.);
+            let inherited_strikethrough = StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            };
+
+            // Case 1: Adjacent runs with `color: None` strikethrough and the same
+            // `style_run.color`, differing only in `background_color`.
+            // The resolved strikethrough color is the same, so they should coalesce
+            // into a single primitive.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: Some(black()),
+                        underline: None,
+                        strikethrough: Some(inherited_strikethrough),
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: Some(inherited_strikethrough),
+                    },
+                ],
+                false,
+                window,
+            );
+            window.clear_painted_scene();
+            line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            let scene = window.flatten_painted_scene();
+            assert_eq!(
+                scene.underlines.len(),
+                1,
+                "adjacent runs with inherited strikethrough color and same text color should coalesce into one primitive"
+            );
+
+            // Case 2: `color: None` followed by explicit `color: Some(same_color)`.
+            // Both resolve to the same effective color, so they should coalesce.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: Some(StrikethroughStyle {
+                            color: None,
+                            ..inherited_strikethrough
+                        }),
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: Some(StrikethroughStyle {
+                            color: Some(text_color),
+                            ..inherited_strikethrough
+                        }),
+                    },
+                ],
+                false,
+                window,
+            );
+            window.clear_painted_scene();
+            line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            let scene = window.flatten_painted_scene();
+            assert_eq!(
+                scene.underlines.len(),
+                1,
+                "strikethrough color: None and Some(same_color) should coalesce into one primitive"
+            );
+
+            // Case 3: `color: None` strikethrough with different `style_run.color`.
+            // The resolved colors differ, so they should split into two primitives.
+            let line = underline_test_line(
+                "abcdef",
+                &[
+                    DecorationRun {
+                        len: 3,
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: Some(inherited_strikethrough),
+                    },
+                    DecorationRun {
+                        len: 3,
+                        color: other_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: Some(inherited_strikethrough),
+                    },
+                ],
+                false,
+                window,
+            );
+            window.clear_painted_scene();
+            line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            let scene = window.flatten_painted_scene();
+            assert_eq!(
+                scene.underlines.len(),
+                2,
+                "adjacent runs with different effective strikethrough colors should split into two primitives"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn reordered_decorations_follow_source_clusters(cx: &mut TestAppContext) {
         test_underline_handler_at_scales(cx, |window, cx| {
             let line = make_shaped_line(
@@ -1559,7 +1830,7 @@ mod tests {
             cx.platform()
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }

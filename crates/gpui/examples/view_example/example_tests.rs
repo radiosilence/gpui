@@ -6,7 +6,9 @@
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Context, Entity, KeyBinding, TestAppContext, Window, prelude::*};
+    use std::time::Duration;
+
+    use gpui::{Context, Entity, KeyBinding, TestAppContext, Window, point, prelude::*, px};
 
     use crate::example_editor::Editor;
     use crate::example_input::Input;
@@ -71,6 +73,34 @@ mod tests {
         });
 
         (a, a_value, b_value, cx)
+    }
+
+    #[gpui::test]
+    fn blinking_does_not_notify_the_input_value(cx: &mut TestAppContext) {
+        struct StringInput(Entity<String>);
+
+        impl Render for StringInput {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Input::new(self.0.clone())
+            }
+        }
+
+        let value = cx.new(|_| String::new());
+        let (_, mut cx) = cx.add_window_view(|_, _| StringInput(value.clone()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // Fail on the first spurious notification instead of hanging in a feedback loop.
+        let guard = cx.update(|_, cx| {
+            cx.observe(&value, |_, _| panic!("blinking must not notify the string"))
+        });
+
+        cx.simulate_click(point(px(10.), px(10.)), Default::default());
+        cx.advance_clock(Duration::from_millis(500));
+        drop(guard);
+
+        cx.simulate_input("x");
+        cx.read_entity(&value, |value, _| assert_eq!(value, "x"));
     }
 
     #[gpui::test]

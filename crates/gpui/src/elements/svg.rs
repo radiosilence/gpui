@@ -126,7 +126,8 @@ impl Element for Svg {
             global_id,
             inspector_id,
             bounds,
-            bounds.size,
+            // Scroll clamping adds the padding, and an SVG has no children to scroll.
+            Default::default(),
             window,
             cx,
             |_, _, hitbox, _, _| hitbox,
@@ -439,7 +440,7 @@ mod tests {
                 window.set_scale_factor(1.);
                 let mut first_tile = None;
                 for _ in 0..2 {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     let sprite = window.rendered_frame.scene.monochrome_sprites[0];
                     let bounds = sprite.bounds;
                     assert_eq!(

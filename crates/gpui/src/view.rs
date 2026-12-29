@@ -680,7 +680,7 @@ mod a11y_replay_tests {
         /// Draw a frame; the tree it sent, if it built one.
         fn draw(&self, cx: &mut TestAppContext) -> Option<TreeUpdate> {
             cx.update_window(self.window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.is_a11y_active().then(|| tree(window))
             })
             .expect("draw")

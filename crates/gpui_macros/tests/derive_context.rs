@@ -63,29 +63,6 @@ fn window_operations_distinguish_the_context_and_entity_windows(cx: &mut gpui::T
     );
 }
 
-#[test]
-#[expect(
-    deprecated,
-    reason = "verify the deprecated derive still implements WindowContext"
-)]
-fn visual_context_aliases_are_interchangeable() {
-    use gpui::prelude::VisualContext;
-
-    #[derive(gpui::AppContext, VisualContext)]
-    struct Legacy<'a> {
-        #[app]
-        app: &'a mut gpui::App,
-        #[window]
-        window: &'a mut gpui::Window,
-    }
-
-    fn needs_window<C: gpui::WindowContext>() {}
-    fn needs_visual<C: gpui::VisualContext>() {
-        needs_window::<C>();
-    }
-    needs_visual::<Legacy<'_>>();
-}
-
 #[gpui::test]
 fn derived_context_supports_scoped_and_direct_access(cx: &mut gpui::App) {
     use gpui::AppContext as _;

@@ -34,7 +34,9 @@ impl KeyContext {
             "os",
             match os {
                 crate::OperatingSystem::Mac => "macos",
-                crate::OperatingSystem::Linux | crate::OperatingSystem::FreeBsd => "linux",
+                crate::OperatingSystem::Linux
+                | crate::OperatingSystem::FreeBsd
+                | crate::OperatingSystem::Illumos => "linux",
                 crate::OperatingSystem::Windows => "windows",
                 crate::OperatingSystem::Ios => "ios",
                 crate::OperatingSystem::Android => "android",
@@ -535,22 +537,6 @@ mod tests {
 
     use super::*;
     use KeyBindingContextPredicate::*;
-
-    #[test]
-    fn test_actions_definition() {
-        {
-            actions!(test_only, [A, B, C, D, E, F, G]);
-        }
-
-        {
-            actions!(
-                test_only,
-                [
-                    H, I, J, K, L, M, N, // Don't wrap, test the trailing comma
-                ]
-            );
-        }
-    }
 
     #[test]
     fn test_parse_context() {

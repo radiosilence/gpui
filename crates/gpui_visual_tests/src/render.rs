@@ -285,7 +285,7 @@ impl SceneRenderer {
     fn draw(&mut self, window: AnyWindowHandle) -> Result<()> {
         self.cx.update_window(window, |_, window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })?;
         self.cx.run_until_parked_with_frame();
         Ok(())
@@ -294,7 +294,7 @@ impl SceneRenderer {
     /// Draws the window, reusing the paint of views that weren't notified.
     fn draw_dirty(&mut self, window: AnyWindowHandle) -> Result<()> {
         self.cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })?;
         self.cx.run_until_parked_with_frame();
         Ok(())

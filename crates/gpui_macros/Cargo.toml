@@ -32,3 +32,8 @@ syn = { workspace = true, default-features = true, features = ["full", "extra-tr
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["inspector", "test-support"] }
+trybuild = "1.0.128"
+
+[package.metadata.cargo-shear]
+# Compiled by trybuild from tests/ui.rs.
+ignored-paths = ["tests/ui/*/*.rs"]
