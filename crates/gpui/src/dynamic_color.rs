@@ -38,6 +38,8 @@ pub type ColorSource = dyn Fn(Instant, &mut [Rgba], &mut [Option<Instant>]) + Se
 struct Table {
     values: [Rgba; DYNAMIC_COLORS],
     used: [bool; DYNAMIC_COLORS],
+    /// The generation each entry's value last changed in.
+    changed: [u64; DYNAMIC_COLORS],
     source: Option<Arc<ColorSource>>,
 }
 
@@ -49,6 +51,7 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
         a: 0.0,
     }; DYNAMIC_COLORS],
     used: [false; DYNAMIC_COLORS],
+    changed: [0; DYNAMIC_COLORS],
     source: None,
 });
 
@@ -87,7 +90,7 @@ impl ColorHandle {
         // At rest until the source says otherwise: the deadline of whoever
         // held the entry before is not this holder's.
         MOVING_UNTIL[index].store(0, Ordering::Relaxed);
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        table.changed[index] = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         Some(Self(index as u16))
     }
 
@@ -183,12 +186,13 @@ pub fn refresh_dynamic_colors(at: Instant) {
         // Only the entries the source changed: one claimed meanwhile keeps
         // the colour it was claimed at.
         let mut table = TABLE.lock();
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         for (index, value) in values.iter().enumerate() {
             if *value != before[index] {
                 table.values[index] = *value;
+                table.changed[index] = generation;
             }
         }
-        GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -213,6 +217,19 @@ pub fn dynamic_color_moving(index: usize, at: Instant) -> bool {
 /// Moves whenever an entry's value changes.
 pub fn dynamic_colors_generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
+}
+
+/// The entries whose value has changed since `generation`, if only to change
+/// back, and the generation now.
+pub(crate) fn dynamic_colors_changed_since(generation: u64) -> (u64, DynamicColorSet) {
+    let table = TABLE.lock();
+    let mut changed = DynamicColorSet::default();
+    for (index, at) in table.changed.iter().enumerate() {
+        if *at > generation {
+            changed.insert(index);
+        }
+    }
+    (GENERATION.load(Ordering::Relaxed), changed)
 }
 
 /// The table as a renderer uploads it: four floats per entry, red, green,
@@ -428,6 +445,10 @@ mod tests {
         };
         // Drawn in by the frame, and by a shader on it.
         for (color, named) in [(handle.hsla(1.0), false), (crate::black(), true)] {
+            // As a renderer does; the test platform draws with none. Before
+            // the window is there, so only its request finds the change.
+            turn(0.0);
+            refresh_dynamic_colors(Instant::now());
             let uniforms = Arc::new(crate::ShaderUniforms::new());
             if named {
                 uniforms.set_color(0, handle.hsla(1.0));
@@ -444,7 +465,6 @@ mod tests {
                 cx.run_until_parked();
                 test_window.draw_count() - before
             };
-            turn(0.0);
             while presents(cx) > 0 {}
             turn(1.0);
             assert_eq!(presents(cx), 0, "nobody asked");
@@ -452,6 +472,14 @@ mod tests {
                 .unwrap();
             assert_eq!(presents(cx), 1, "named by a shader: {named}");
             assert_eq!(presents(cx), 0, "and once");
+            // Changed and changed back, it may have been shown in between.
+            for green in [0.0, 1.0] {
+                turn(green);
+                refresh_dynamic_colors(Instant::now());
+            }
+            cx.update_window(window.into(), |_, window, _| window.request_present())
+                .unwrap();
+            assert_eq!(presents(cx), 1, "changed back, by a shader: {named}");
             // One that nothing in the window is drawn in is no reason to.
             beside_turned.store(!named, Ordering::Relaxed);
             cx.update_window(window.into(), |_, window, _| window.request_present())
