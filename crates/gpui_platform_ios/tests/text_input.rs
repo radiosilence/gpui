@@ -41,7 +41,17 @@ mod window {
         }
     }
 
-    pub(crate) fn reclaim_hardware_keys(_from: &objc2_ui_kit::UIResponder) {}
+    thread_local! {
+        static RECLAIMS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reclaims() -> usize {
+        RECLAIMS.with(Cell::get)
+    }
+
+    pub(crate) fn reclaim_hardware_keys(_from: &objc2_ui_kit::UIResponder) {
+        RECLAIMS.with(|reclaims| reclaims.set(reclaims.get() + 1));
+    }
 
     #[derive(Default)]
     pub(crate) struct WindowReference(pub(crate) RefCell<Weak<IosWindowState>>);
@@ -61,7 +71,7 @@ fn main() {
     #[cfg(target_os = "ios")]
     {
         let main_thread = objc2::MainThreadMarker::new().expect("native test runs on main thread");
-        text_input::tests::native_protocol_smoke_test(main_thread);
+        text_input::tests::native_protocol_smoke_test(main_thread, window::reclaims);
         text_input::tests::stale_objects_do_not_route_to_handler(
             main_thread,
             window::handler_queries,

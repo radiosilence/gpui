@@ -220,8 +220,31 @@ define_class!(
                 // without changing GPUI focus. A repaint must not reclaim it.
                 self.ivars().keyboard_desired.set(false);
                 self.ivars().keyboard_eligible.set(false);
+                // Which of the two it was shows only once UIKit is done.
+                // SAFETY: the class defines the selector, which takes no
+                // argument, and the main run loop holds the view until then.
+                unsafe {
+                    self.performSelector_withObject_afterDelay(sel!(finishEditing), None, 0.0);
+                }
             }
             resigned
+        }
+
+        // Where UIKit ended the editing and gave the keyboard to nobody, as
+        // the key that dismisses an iPad's software keyboard does, the field
+        // loses GPUI's focus too, and a hardware keyboard goes back to the
+        // window. Something UIKit presents over the window keeps it.
+        #[unsafe(method(finishEditing))]
+        fn finish_editing(&self) {
+            let Some(window) = self.window() else { return; };
+            let presenting = window
+                .rootViewController()
+                .is_some_and(|root| root.presentedViewController().is_some());
+            if self.ivars().keyboard_desired.get() || presenting || holds_first_responder(&window) {
+                return;
+            }
+            self.with_handler(PlatformInputHandler::end_editing);
+            super::window::reclaim_hardware_keys(self);
         }
 
         // A hardware keyboard's modifiers, noted for what UIKit turns into
@@ -983,6 +1006,20 @@ fn checked_offset(position: usize, offset: isize, document_length: usize) -> Opt
     (position <= document_length).then_some(position)
 }
 
+/// Whether `view`, anything in it, or the controller of either is the first
+/// responder.
+fn holds_first_responder(view: &UIView) -> bool {
+    view.isFirstResponder()
+        // A view its controller made is followed by it.
+        || view
+            .nextResponder()
+            .is_some_and(|next| next.isFirstResponder())
+        || view
+            .subviews()
+            .iter()
+            .any(|view| holds_first_responder(&view))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1003,6 +1040,20 @@ pub(super) mod tests {
         unsafe impl NSObjectProtocol for CompetingResponder {}
 
         impl CompetingResponder {
+            #[unsafe(method(canBecomeFirstResponder))]
+            fn can_become_first_responder(&self) -> bool { true }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super = UIViewController)]
+        #[thread_kind = MainThreadOnly]
+        #[name = "GPUICompetingResponderTestController"]
+        struct CompetingController;
+
+        unsafe impl NSObjectProtocol for CompetingController {}
+
+        impl CompetingController {
             #[unsafe(method(canBecomeFirstResponder))]
             fn can_become_first_responder(&self) -> bool { true }
         }
@@ -1048,7 +1099,10 @@ pub(super) mod tests {
         dead_code,
         reason = "called by the main-thread integration-test harness"
     )]
-    pub(crate) fn native_protocol_smoke_test(main_thread: MainThreadMarker) {
+    pub(crate) fn native_protocol_smoke_test(
+        main_thread: MainThreadMarker,
+        reclaims: fn() -> usize,
+    ) {
         stale_native_objects_test(main_thread);
         let view = TextInputView::new(CGRect::ZERO, main_thread);
         let position = view.new_position(3);
@@ -1193,6 +1247,8 @@ pub(super) mod tests {
             !view.ivars().keyboard_desired.get(),
             "native resignation must cancel the outstanding keyboard request"
         );
+        view.finish_editing(sel!(finishEditing));
+        assert_eq!(reclaims(), 1, "nothing else took the keyboard");
 
         view.refresh_keyboard();
         view.reconcile_text_input(sel!(reconcileTextInput));
@@ -1209,9 +1265,24 @@ pub(super) mod tests {
         assert!(other.becomeFirstResponder());
         assert!(!view.isFirstResponder());
         assert!(!view.ivars().keyboard_desired.get());
+        view.finish_editing(sel!(finishEditing));
+        assert_eq!(reclaims(), 1, "another view did");
         view.refresh_keyboard();
         view.reconcile_text_input(sel!(reconcileTextInput));
         assert!(other.isFirstResponder());
+
+        view.set_keyboard_visible(true);
+        view.ivars().keyboard_eligible.set(true);
+        assert!(view.becomeFirstResponder());
+        let child = CompetingController::alloc(main_thread).set_ivars(());
+        let child: Retained<CompetingController> = unsafe { msg_send![super(child), init] };
+        controller.addChildViewController(&child);
+        view.addSubview(&child.view().expect("a controller's view"));
+        assert!(child.becomeFirstResponder());
+        assert!(!view.isFirstResponder());
+        view.finish_editing(sel!(finishEditing));
+        assert_eq!(reclaims(), 1, "a view controller did");
+        assert!(child.isFirstResponder());
 
         view.set_keyboard_visible(true);
         view.ivars().keyboard_eligible.set(true);
