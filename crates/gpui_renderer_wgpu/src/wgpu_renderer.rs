@@ -3879,6 +3879,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let Some(profiler) = &renderer.gpu_frame_profiler else {
             assert!(renderer.take_gpu_stats().is_err());
@@ -3947,6 +3948,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let target_texture = |renderer: &WgpuHeadlessRenderer| {
             renderer
@@ -4162,6 +4164,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_draws_shader_quads() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         static HALF: gpui::ShaderProgram = gpui::ShaderProgram {
             name: "test-half",
             msl: "",
@@ -4273,6 +4276,7 @@ fn shade(position: vec2<f32>, size: vec2<f32>, time: f32, u: array<vec4<f32>, 20
     #[cfg(target_os = "linux")]
     #[test]
     fn wgpu_composed_present_matches_a_whole_render() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let uniforms = Arc::new(gpui::ShaderUniforms::new());
         for covered in [false, true] {

@@ -737,6 +737,7 @@ mod tests {
 
     #[test]
     fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let context = |limit| -> anyhow::Result<_> {
             let (instance, adapter, device, queue) = test_device(Some(limit))?;
             Ok(WgpuContext::from_native_adapter_and_device(
@@ -775,6 +776,7 @@ mod tests {
 
     #[test]
     fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
 
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
@@ -799,6 +801,7 @@ mod tests {
 
     #[test]
     fn reused_texture_id_has_new_generation() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let size = Size {
@@ -863,6 +866,7 @@ mod tests {
 
     #[test]
     fn oversized_tiles_use_dedicated_exact_size_textures() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
@@ -918,6 +922,7 @@ mod tests {
 
     #[test]
     fn transient_and_small_keeper_cycles_do_not_fragment_pages() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
@@ -971,6 +976,7 @@ mod tests {
 
     #[test]
     fn remove_cancels_pending_upload_on_shared_packed_texture() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
@@ -1008,6 +1014,7 @@ mod tests {
 
     #[test]
     fn clear_reports_glyphs_invalidated_once() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
