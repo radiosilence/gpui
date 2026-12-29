@@ -13,8 +13,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
-    time::Duration,
+    borrow::Cow, cell::Cell, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc,
+    slice, time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -123,6 +123,9 @@ pub struct Scene {
     /// intermediate texture is the window's).
     pub layer_group_frames: Vec<Option<Bounds<ScaledPixels>>>,
     group_stack: Vec<usize>,
+    /// For a layer group: a present took something its shaders asked to be
+    /// shown, and its texture is still to be drawn again with it.
+    shaders_asked: Cell<bool>,
     /// The dynamic colours this scene's primitives are drawn in, layer
     /// groups' included, so a renderer draws again what holds one that
     /// changed.
@@ -172,6 +175,7 @@ impl Scene {
         self.layer_groups.clear();
         self.layer_group_frames.clear();
         self.group_stack.clear();
+        self.shaders_asked.set(false);
         self.dynamic_colors = Default::default();
         self.native_views.clear();
         self.animations.clear();
@@ -261,10 +265,12 @@ impl Scene {
 
     /// Whether group `group`, held from an earlier present, is drawn again
     /// at the present at `now`: while a shader in it is live, once more after
-    /// they stop so the last value lands, when a dynamic colour it is drawn
-    /// in changed (`changed`), and when a group nested in it was drawn
-    /// again. `was_moving` is the group's from the last present, updated
-    /// here; `redrawn` holds the groups drawn this present.
+    /// they stop so the last value lands, when the present took something
+    /// one asked to be shown ([`take_shader_present`](Self::take_shader_present)),
+    /// when a dynamic colour it is drawn in changed (`changed`), and when a
+    /// group nested in it was drawn again. `was_moving` is the group's from
+    /// the last present, updated here; `redrawn` holds the groups drawn this
+    /// present.
     pub fn layer_group_stale(
         &self,
         group: usize,
@@ -278,8 +284,10 @@ impl Scene {
         };
         let moving = group.has_live_shaders(now);
         let landing = std::mem::replace(was_moving, moving);
+        let asked = group.shaders_asked.take();
         moving
             || landing
+            || asked
             || group.dynamic_colors.intersects(changed)
             || group.shaders.iter().any(|shader| {
                 shader
@@ -347,6 +355,16 @@ impl Scene {
             || self.layer_groups_want_present(now)
     }
 
+    /// Notes the layer groups with a shader that asks to be shown at `now`.
+    fn note_shaders_asked(&self, now: gpui_scheduler::Instant) {
+        for group in &self.layer_groups {
+            if group.wants_shader_present(now) {
+                group.shaders_asked.set(true);
+            }
+            group.note_shaders_asked(now);
+        }
+    }
+
     /// [`wants_shader_present`](Self::wants_shader_present) for the shaders in
     /// layer groups alone.
     pub(crate) fn layer_groups_want_present(&self, now: gpui_scheduler::Instant) -> bool {
@@ -371,15 +389,36 @@ impl Scene {
             .min()
     }
 
+    /// Notes that dynamic colours the shaders name move at `now`, or are among
+    /// the `changed`, layer groups' included.
+    pub(crate) fn note_moving_shader_colors(
+        &self,
+        now: gpui_scheduler::Instant,
+        changed: &crate::DynamicColorSet,
+    ) {
+        for shader in &self.shaders {
+            shader.uniforms.note_moving_colors(now, changed);
+        }
+        for group in &self.layer_groups {
+            group.note_moving_shader_colors(now, changed);
+        }
+    }
+
     /// Takes what the present being made at `now` shows of every shader,
     /// layer groups' included ([`crate::ShaderUniforms::take_present`]), so
     /// each one's change is taken once. Whether it showed something one of
     /// them asked for.
     pub fn take_shader_present(&self, now: gpui_scheduler::Instant) -> bool {
-        let groups = self
-            .layer_groups
-            .iter()
-            .fold(false, |any, group| group.take_shader_present(now) | any);
+        // Before any is taken, as uniforms can be shared between groups, and
+        // again for a write that came meanwhile.
+        self.note_shaders_asked(now);
+        let groups = self.layer_groups.iter().fold(false, |any, group| {
+            let shown = group.take_shader_present(now);
+            if shown {
+                group.shaders_asked.set(true);
+            }
+            shown | any
+        });
         self.shaders
             .iter()
             .fold(false, |any, shader| shader.uniforms.take_present(now) | any)
@@ -2595,6 +2634,41 @@ mod layer_group_tests {
         uniforms.present_until(None);
         assert!(stale(&scene, &mut was_moving, &[false]), "the landing");
         assert!(!stale(&scene, &mut was_moving, &[false]));
+    }
+
+    /// A write to a shader at rest in a group draws the group again, though
+    /// the present takes it as shown before the groups are drawn, and once:
+    /// every group that shader is in, a group around one included.
+    #[test]
+    fn a_group_is_drawn_again_for_a_write_to_a_shader_at_rest() {
+        let mut scene = Scene::default();
+        let inner = shader(bounds(120.0, 70.0, 10.0, 10.0));
+        let uniforms = inner.uniforms.clone();
+        scene.push_group();
+        scene.insert_primitive(inner.clone());
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.push_group();
+        scene.push_group();
+        scene.insert_primitive(inner);
+        scene.pop_group(shader(bounds(100.0, 50.0, 50.0, 50.0)));
+        scene.pop_group(shader(bounds(100.0, 50.0, 200.0, 100.0)));
+        scene.finish();
+        let now = gpui_scheduler::Instant::now();
+        // A nested group comes after the one around it, and is drawn first.
+        let redrawn = |scene: &Scene| {
+            let mut redrawn = [false; 3];
+            for group in (0..3).rev() {
+                redrawn[group] =
+                    scene.layer_group_stale(group, now, &Default::default(), &mut false, &redrawn);
+            }
+            redrawn
+        };
+        assert_eq!(redrawn(&scene), [false; 3]);
+        uniforms.set(0, 0.5);
+        assert!(scene.take_shader_present(now));
+        assert_eq!(redrawn(&scene), [true; 3]);
+        scene.take_shader_present(now);
+        assert_eq!(redrawn(&scene), [false; 3]);
     }
 
     /// A group composing one drawn again this present is drawn again too.

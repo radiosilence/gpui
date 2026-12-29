@@ -389,14 +389,12 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         prepare: None,
     };
 
-    /// A scene of one shader, moved by `uniforms`.
-    fn scene(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::Scene {
+    fn shader(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::PaintShader {
         let bounds = gpui::Bounds {
             origin: gpui::point(gpui::ScaledPixels(8.0), gpui::ScaledPixels(8.0)),
             size: gpui::size(gpui::ScaledPixels(16.0), gpui::ScaledPixels(16.0)),
         };
-        let mut scene = gpui::Scene::default();
-        scene.insert_primitive(gpui::PaintShader {
+        gpui::PaintShader {
             order: 0,
             bounds,
             content_mask: gpui::ContentMask { bounds },
@@ -405,7 +403,13 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
             image: None,
             group: None,
             group_inset: Default::default(),
-        });
+        }
+    }
+
+    /// A scene of one shader, moved by `uniforms`.
+    fn scene(uniforms: &Arc<gpui::ShaderUniforms>) -> gpui::Scene {
+        let mut scene = gpui::Scene::default();
+        scene.insert_primitive(shader(uniforms));
         scene.finish();
         scene
     }
@@ -516,6 +520,41 @@ float4 shade(float2 position, float2 size, float time, constant float *u, textur
         presents.start();
         frame(FrameCadence::Idle, false, false);
         assert!(!presents.presented(), "as is one with nothing moving");
+    }
+
+    // A write to a shader at rest in a layer group is the main thread's to
+    // show, as it alone draws the group's texture, and it is told of it.
+    #[test]
+    fn a_write_in_a_layer_group_asks_the_main_thread_for_a_frame() {
+        let mut renderer =
+            crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
+        renderer.set_keeps_present_plan(true);
+        renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
+        let layer = renderer
+            .layer()
+            .expect("a window renderer's layer")
+            .retain();
+        let presents = ShaderPresents::new(layer, std::ptr::null_mut(), no_frame);
+        let uniforms = Arc::new(gpui::ShaderUniforms::new());
+        let mut scene = gpui::Scene::default();
+        scene.push_group();
+        scene.insert_primitive(shader(&uniforms));
+        scene.pop_group(shader(&Default::default()));
+        scene.finish();
+        presents.replace_plan(|| {
+            renderer.draw(&scene);
+            renderer.present_plan()
+        });
+        presents.end_frame(false);
+        let tick = || {
+            presents
+                .shared
+                .step(Instant::now(), CAMetalLayer::nextDrawable)
+        };
+
+        assert_eq!(tick(), Tick::Pause, "all at rest");
+        uniforms.set(0, 0.5);
+        assert_eq!(tick(), Tick::Draw);
     }
 
     // A tick presents on the present thread only while GPUI wants no frame,

@@ -383,6 +383,15 @@ impl ShaderUniforms {
             })
     }
 
+    /// Whether a block names one of `colors`.
+    fn names_any(&self, colors: &crate::DynamicColorSet) -> bool {
+        self.has_dynamic_colors()
+            && self.colors.iter().any(|entry| {
+                let entry = entry.load(Ordering::Relaxed);
+                entry != 0 && colors.contains(entry as usize - 1)
+            })
+    }
+
     /// The value at `index` as it stands.
     pub fn get(&self, index: usize) -> f32 {
         f32::from_bits(self.values[index].load(Ordering::Relaxed))
@@ -594,6 +603,15 @@ impl ShaderUniforms {
         }
         let at = since_epoch(at).max(self.last_present.load(Ordering::Relaxed));
         ((at - origin) as f64 / 1e9, values)
+    }
+
+    /// Notes that a dynamic colour a block names moves at `now`, or is among
+    /// the `changed`, so that a present shows it even if it has come to rest
+    /// by then.
+    pub(crate) fn note_moving_colors(&self, now: Instant, changed: &crate::DynamicColorSet) {
+        if self.names_any(changed) || self.colors_moving(now) {
+            self.colors_moved.store(true, Ordering::Relaxed);
+        }
     }
 }
 

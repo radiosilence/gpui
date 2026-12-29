@@ -1148,6 +1148,15 @@ fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
+/// The colour table as it stands and its generation, read first so that a
+/// change meanwhile is not missed.
+fn dynamic_colors_now() -> (u64, Vec<f32>) {
+    let generation = crate::dynamic_colors_generation();
+    let mut table = Vec::new();
+    crate::dynamic_colors_frame(&mut table);
+    (generation, table)
+}
+
 fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
     platform_window.is_subpixel_rendering_supported()
         && platform_window.background_appearance() == WindowBackgroundAppearance::Opaque
@@ -1312,6 +1321,9 @@ pub struct Window {
     /// Whether the dynamic colours the frame is drawn in were moving at
     /// the last present: the present after they stop lands them.
     dynamic_colors_moved: Cell<bool>,
+    /// [`crate::dynamic_colors_generation`] when a present was last asked
+    /// for, and the colour table then: which colours have changed since.
+    dynamic_colors_asked: RefCell<(u64, Vec<f32>)>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2574,6 +2586,7 @@ impl Window {
             needs_present,
             present_at: Cell::new(Instant::now()),
             dynamic_colors_moved: Cell::new(false),
+            dynamic_colors_asked: RefCell::new(dynamic_colors_now()),
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -5548,6 +5561,17 @@ impl Window {
         moving || landed
     }
 
+    /// The dynamic colours that have changed since a present was last asked
+    /// for.
+    fn take_changed_dynamic_colors(&self) -> crate::DynamicColorSet {
+        let mut asked = self.dynamic_colors_asked.borrow_mut();
+        if asked.0 == crate::dynamic_colors_generation() {
+            return Default::default();
+        }
+        let before = std::mem::replace(&mut *asked, dynamic_colors_now());
+        crate::changed_dynamic_colors(&before.1, &asked.1)
+    }
+
     /// Asks for a present with no frame drawn, so a shader whose uniforms
     /// changed is shown with them. Wakes a parked window; a hidden or
     /// occluded one stays asleep. While only paced shaders move
@@ -5555,8 +5579,23 @@ impl Window {
     /// the platform may show it at its next paced frame. Callable from the
     /// window's thread; a write to a shader's uniforms from another thread
     /// asks for the present its own way, through the window's waker.
+    ///
+    /// Runs the app's colour source ([`set_color_source`](crate::set_color_source)),
+    /// which alone knows whether a dynamic colour has begun to move.
     pub fn request_present(&self) {
-        if !self.platform_window.wake_for_present() {
+        let at = self.present_time();
+        crate::refresh_dynamic_colors(at);
+        let changed = self.take_changed_dynamic_colors();
+        let scene = &self.rendered_frame.scene;
+        scene.note_moving_shader_colors(at, &changed);
+        // Drawn into the frame's layers, which only a frame of the window's
+        // draws again.
+        let layers_change =
+            scene.dynamic_colors.intersects(&changed) || scene.dynamic_colors.moving(at);
+        if layers_change {
+            self.dynamic_colors_moved.set(true);
+        }
+        if layers_change || !self.platform_window.wake_for_present() {
             self.invalidator.wake_platform();
         }
     }
