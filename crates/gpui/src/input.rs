@@ -418,6 +418,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_platform_ending_an_elements_editing_takes_the_focus_from_it_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, cx| ConfigurationTestView {
+            focus_handle: cx.focus_handle(),
+            configuration: TextInputConfiguration::default(),
+            accepts_text_input: true,
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.platform().expect_window(window.into());
+        let field = view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.focus(&field, cx);
+            window.draw(cx);
+        })
+        .unwrap();
+
+        use crate::PlatformWindow as _;
+        let mut handler = test_window.take_input_handler().unwrap();
+        handler.end_editing();
+        let other = cx
+            .update_window(window.into(), |_, window, cx| {
+                assert_eq!(window.focused(cx), None);
+                let other = cx.focus_handle();
+                window.focus(&other, cx);
+                other
+            })
+            .unwrap();
+        handler.end_editing();
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(other.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn text_notifications_require_a_focused_input_and_track_field_changes(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| ConfigurationTestView {
             focus_handle: cx.focus_handle(),

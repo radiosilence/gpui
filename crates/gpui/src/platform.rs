@@ -2845,6 +2845,20 @@ impl PlatformInputHandler {
             .unwrap_or(false)
     }
 
+    /// Takes the window's focus from the element this handler edits, where
+    /// the platform has ended its editing unasked, as the key that dismisses
+    /// an iPad's software keyboard does. The focus of anything else stays.
+    pub fn end_editing(&mut self) {
+        let focus_id = self.focus_id;
+        self.cx
+            .update(|window, cx| {
+                if focus_id.is_some_and(|id| id.is_focused(window)) {
+                    window.blur(cx);
+                }
+            })
+            .ok();
+    }
+
     /// See [`InputHandler::prefers_ime_for_printable_keys`].
     ///
     /// This is not a pure delegation to the handler: while a multi-stroke binding is pending this
