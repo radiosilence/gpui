@@ -170,6 +170,7 @@ pub use color::{
 };
 #[cfg(feature = "profiler")]
 pub use debug_overlay::DebugFrameOverlayMode;
+pub(crate) use dynamic_color::dynamic_colors_changed_since;
 pub use dynamic_color::{
     ColorHandle, ColorSource, DYNAMIC_COLORS, DynamicColorSet, changed_dynamic_colors,
     dynamic_color_moving, dynamic_color_of, dynamic_color_rgba, dynamic_colors_frame,
