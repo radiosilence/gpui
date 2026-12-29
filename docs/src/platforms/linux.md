@@ -60,6 +60,15 @@ window. Neither is enabled by default.
 Enable both to support either backend. Each brings in the renderer and text
 system, so you don't need `font-kit` on Linux or FreeBSD.
 
+The `keyring` feature enables credential storage through `oo7` by default. If you
+disable default features and use credential storage, add `keyring` to your
+`gpui_platform` features. Without it, credential reads, writes, and deletes
+return an error with kind `std::io::ErrorKind::Unsupported`.
+
+To omit `oo7`, set `default-features = false` on `gpui_platform` and list the
+features you still need, such as `image`, `wayland`, and `x11`. Cargo combines
+features, so check that no other dependency enables `keyring`.
+
 ## Platform notes {#platform-notes}
 
 - Run your app from a graphical session. With both backends enabled, GPUI

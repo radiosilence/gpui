@@ -459,7 +459,7 @@ mod tests {
         });
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
         });
     }
@@ -479,19 +479,19 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(1);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(2);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
@@ -515,7 +515,7 @@ mod tests {
         for frame_index in 0..3 {
             active_frame.set(frame_index);
             view.update(cx, |_, cx| cx.notify());
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
         }
 
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
@@ -539,14 +539,14 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = Some(image_b.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
 
@@ -554,7 +554,7 @@ mod tests {
             view.image = Some(image_c.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
@@ -608,7 +608,7 @@ mod tests {
             }))
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
     }
 
     #[gpui::test]
@@ -623,14 +623,14 @@ mod tests {
             cached_child: None,
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         drop(image);
@@ -648,12 +648,12 @@ mod tests {
         });
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.drop_image(image.clone()).unwrap();
             assert!(window.has_image_atlas_entry(&image));
 
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.has_image_atlas_entry(&image));
         });
 
@@ -662,7 +662,7 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!window.has_image_atlas_entry(&image));
         });
     }
@@ -688,7 +688,7 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -696,7 +696,7 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -704,7 +704,7 @@ mod tests {
             view.cached_child = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
     }
@@ -756,7 +756,7 @@ mod tests {
                     )))
                 })
                 .unwrap();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
@@ -765,7 +765,7 @@ mod tests {
 
         cx.update(|window, cx| {
             window.set_scale_factor(initial_scale + 1.0);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
@@ -824,7 +824,7 @@ mod tests {
             view.update(cx, |view, _| {
                 view.clip = Bounds::new(point(px(2.1), px(0.)), size(px(20.), px(8.)));
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let crop = window.rendered_frame.scene.polychrome_sprites[0];
             assert_eq!(crop.tile.bounds.bottom_right(), tile.bounds.bottom_right());
             assert_eq!(
@@ -868,7 +868,7 @@ mod tests {
             view.update(cx, |view, _| {
                 view.clip = Bounds::new(Point::default(), size(px(1.), px(1.)));
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let crop = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(crop.bounds.size, size(DevicePixels(1), DevicePixels(1)));
             assert_eq!(crop.bounds.bottom_right(), tile.bounds.bottom_right());
@@ -903,7 +903,7 @@ mod tests {
                     view.full.size = size(px(w2 as f32), px(h2 as f32));
                     view.clip = view.full;
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = window.rendered_frame.scene.polychrome_sprites[0];
                 assert_eq!(
                     sprite.bounds.size.map(DevicePixels::from),
@@ -936,7 +936,7 @@ mod tests {
                     view.full.size = size(px(width), px(width / 2.));
                     view.clip = view.full;
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = window.rendered_frame.scene.polychrome_sprites[0];
                 assert_eq!(
                     sprite.tile.bounds.size,
@@ -950,7 +950,7 @@ mod tests {
             assert_eq!(atlas.uploads.borrow().len(), 1);
             atlas.remove_where(&mut |_| true);
             atlas.reject_next.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 window.rendered_frame.scene.polychrome_sprites[0]
                     .tile
@@ -958,7 +958,7 @@ mod tests {
                     .size,
                 size(DevicePixels(16), DevicePixels(16))
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 window.rendered_frame.scene.polychrome_sprites[0]
                     .tile
@@ -999,7 +999,7 @@ mod tests {
             window.sprite_atlas = atlas.clone();
             window.replace_root(cx, |_, _| Portrait);
             for _ in 0..2 {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = &window.rendered_frame.scene.monochrome_sprites[0];
                 assert_eq!(
                     sprite.tile.bounds.size,
@@ -1013,7 +1013,7 @@ mod tests {
             }
             assert_eq!(atlas.uploads.borrow().len(), 1);
             atlas.remove_where(&mut |_| true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(atlas.uploads.borrow().len(), 2);
         });
     }
@@ -1131,12 +1131,12 @@ mod tests {
                 cached_child: None,
             });
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
             assert!(window.rendered_frame.painted_images.is_empty());
 
             atlas.insert_image_on_texture(params, 0).unwrap();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
     }

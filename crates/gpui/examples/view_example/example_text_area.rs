@@ -56,7 +56,13 @@ impl gpui::View for TextArea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let editor = match self.source {
             Source::Value(value) => {
-                window.use_state(cx, move |window, cx| Editor::over(value, window, cx))
+                // Store a handle to the editor, not the editor itself. See `Input`.
+                window
+                    .use_state(cx, |window, cx| {
+                        cx.new(|cx| Editor::over(value, window, cx))
+                    })
+                    .read(cx)
+                    .clone()
             }
             Source::Editor(editor) => editor,
         };

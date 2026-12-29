@@ -247,7 +247,7 @@ pub use platform::PlatformHeadlessRenderer;
 pub use platform::ThreadedDispatcher;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use platform::VisualTestPlatform;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
@@ -360,9 +360,9 @@ pub use view::{AnyView, AnyWeakView, EmptyView, View};
 #[cfg(debug_assertions)]
 pub use window::DebugBelow;
 pub use window::{
-    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_WINDOW_SIZE, DismissEvent,
-    DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
-    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
+    A11ySubtreeBuilder, AnyWindowHandle, DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult,
+    DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent, Focusable, Hitbox,
+    HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
     TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
     outline, quad,

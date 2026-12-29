@@ -1486,17 +1486,17 @@ impl WaylandWindowStatePtr {
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
-            if size.is_none_or(|size| size == state.bounds.size)
-                && scale.is_none_or(|scale| scale == state.scale)
-            {
+            // A zero or negative viewport destination is a protocol error. Clamp the current size
+            // too, since a window can be created empty and then only rescaled.
+            let size = size
+                .unwrap_or(state.bounds.size)
+                .map(|dimension| px(f32::from(dimension).max(1.0)));
+            let scale = scale.unwrap_or(state.scale);
+            if size == state.bounds.size && scale == state.scale {
                 return;
             }
-            if let Some(size) = size {
-                state.bounds.size = size;
-            }
-            if let Some(scale) = scale {
-                state.scale = scale;
-            }
+            state.bounds.size = size;
+            state.scale = scale;
             let device_bounds = state.bounds.to_device_pixels(state.scale);
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);

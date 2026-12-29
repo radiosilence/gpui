@@ -98,7 +98,7 @@ jobs:
       R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
       R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
 
-  miri_scheduler:
+  miri:
     needs: changes
     if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-22.04
@@ -106,9 +106,18 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
+      - uses: ./.github/actions/linux-deps
       - run: rustup toolchain install nightly-2026-10-31 --profile minimal --component miri --component rust-src
       - run: cargo +nightly-2026-10-31 miri clean
       - run: cargo +nightly-2026-10-31 miri test --locked -p gpui_scheduler
+      - env:
+          MIRIFLAGS: -Zmiri-permissive-provenance
+        run: >-
+          cargo +nightly-2026-10-31 miri test --locked -p gpui --lib --no-default-features --
+          arena::tests::
+          app::test::
+          window::tests::nested_window_draw_defers_arena_clear
+          window::tests::escaped_element_is_invalidated_when_draw_
 
   dependencies_and_licenses:
     needs: changes
@@ -187,7 +196,7 @@ jobs:
 
   tests_pass:
     if: always()
-    needs: [changes, style, native, platform, miri_scheduler, dependencies_and_licenses, api_docs, check_scripts]
+    needs: [changes, style, native, platform, miri, dependencies_and_licenses, api_docs, check_scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -206,7 +215,7 @@ jobs:
             and ran("native"; "native")
             and ran("api_docs"; "native_linux")
             and ran("platform"; "platform")
-            and ran("miri_scheduler"; "miri")
+            and ran("miri"; "miri")
             and ran("dependencies_and_licenses"; "deps")
             and ran("check_scripts"; "scripts")
           ' <<< "$RESULTS" > /dev/null

@@ -219,7 +219,7 @@ pub(crate) struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
-    xkb_device_id: i32,
+    pub(crate) xkb_device_id: i32,
     client_side_decorations_supported: bool,
     /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
     /// indexed by screen. Each screen can have its own window manager.
@@ -493,15 +493,7 @@ impl X11Connection {
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_state = read_xkb_state(&xkb_context, &xcb_connection, xkb_device_id)?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let layout_name = xkb_state
@@ -1086,7 +1078,8 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        // The whole list, however many files it has.
+                        u32::MAX,
                     ),
                 )
                 .log_err();
@@ -1171,20 +1164,14 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                // Reading fails if another program changes the keymap at the same time. Keep the old
+                // one until the event for that change arrives.
+                state.xkb = read_xkb_state(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                )
+                .log_err()?;
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -1320,10 +1307,7 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
@@ -1398,10 +1382,7 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
@@ -1449,10 +1430,7 @@ impl X11Client {
                     };
                 }
                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1492,10 +1470,7 @@ impl X11Client {
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1536,10 +1511,7 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -1553,10 +1525,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 // scale is in FP16.16 format: divide by 65536 to get the float value
                 let new_absolute_scale = event.scale as f32 / 65536.0;
                 let previous_scale = state.pinch_scale;
@@ -1576,10 +1545,7 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -2355,6 +2321,13 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     window.set_visibility(visibility);
 }
 
+/// XI2 reports pointer coordinates in FP16.16 fixed point: whole pixels in the
+/// high 16 bits and the fraction in the low 16, so one pixel is 65536 units.
+fn xi2_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
+    let logical = |value: xinput::Fp1616| px(value as f32 / 65536.0 / scale_factor);
+    point(logical(x), logical(y))
+}
+
 fn fp3232_bits(value: xinput::Fp3232) -> i64 {
     (i64::from(value.integral) << 32) | i64::from(value.frac)
 }
@@ -2968,6 +2941,31 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
     scale_factor.is_sign_positive() && scale_factor.is_normal()
 }
 
+/// Reads the keymap and the pressed modifiers from the X server. xkbcommon returns null for a
+/// keymap that it cannot read, which its wrappers pass on.
+fn read_xkb_state(
+    context: &xkbc::Context,
+    connection: &XCBConnection,
+    device_id: i32,
+) -> anyhow::Result<xkbc::State> {
+    let keymap = xkbc::x11::keymap_new_from_device(
+        context,
+        connection,
+        device_id,
+        xkbc::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    anyhow::ensure!(
+        !keymap.get_raw_ptr().is_null(),
+        "X11: Failed to read the keymap"
+    );
+    let state = xkbc::x11::state_new_from_device(&keymap, connection, device_id);
+    anyhow::ensure!(
+        !state.get_raw_ptr().is_null(),
+        "X11: Failed to read the keyboard state"
+    );
+    Ok(state)
+}
+
 #[inline]
 fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -> xkbc::State {
     let keymap = xkb.get_keymap();
@@ -3004,6 +3002,18 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xi2_positions_are_fp16_16() {
+        assert_eq!(
+            xi2_position((60 << 16) | 0x8000, 7 << 16, 1.0),
+            point(px(60.5), px(7.))
+        );
+        assert_eq!(
+            xi2_position(120 << 16, -(4 << 16), 2.0),
+            point(px(60.), px(-2.))
+        );
+    }
 
     #[test]
     fn fractional_scroll_at_large_valuator_positions() {

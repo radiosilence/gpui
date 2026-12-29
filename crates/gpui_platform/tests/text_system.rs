@@ -429,6 +429,23 @@ fn combining_marks_are_positioned_over_their_base() -> Result<()> {
     Ok(())
 }
 
+/// IBM Plex Sans moves the accent up over a capital letter. Positions grow downwards, so its y is
+/// negative.
+#[test]
+fn raised_marks_are_positioned_above_the_baseline() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let layout = layout_text(&*text_system, "X\u{0301}")?;
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .collect::<Vec<_>>();
+    assert_eq!(glyphs.len(), 2);
+    assert_eq!(glyphs[0].position.y, Pixels::ZERO);
+    assert!(glyphs[1].position.y < Pixels::ZERO, "{glyphs:?}");
+    Ok(())
+}
+
 /// Mixed-direction text reaching the shaper through `shape_text`, which only splits lines on
 /// `\n`, once crashed cosmic-text.
 #[test]

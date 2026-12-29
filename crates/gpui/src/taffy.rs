@@ -1313,7 +1313,7 @@ mod tests {
                         before_cached(window);
                     }
                     window.refresh();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     let observation = after_draw(window);
                     let mut bounds = window
                         .rendered_frame
@@ -1892,7 +1892,7 @@ mod tests {
             cx.run_frame();
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     window.layout_node_count()
                 })
                 .expect("window should remain open");

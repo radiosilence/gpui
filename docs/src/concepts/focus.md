@@ -45,7 +45,7 @@ the type's fields. Helpers such as `cx.focus_view(&entity, window)` and
 `cx.focus_self(window)` require it:
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:677:681}}
+{{#include ../../../crates/gpui/examples/input.rs:712:716}}
 ```
 
 ## The focus path {#focus-path}

@@ -314,6 +314,8 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
+        // Declared before `handle` so that a panic in `run` drops it after the app. Windows
+        // left open then still have the display connection their renderers were made with.
         let platform = self.platform.clone();
         let handle = ApplicationHandle {
             cell: App::from_config(self),
@@ -496,8 +498,8 @@ impl MissingGlyphCallbackSlot {
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux and
-    /// FreeBSD, and [`QuitMode::Explicit`] on macOS, iOS and the web.
+    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux,
+    /// FreeBSD and illumos, and [`QuitMode::Explicit`] on macOS, iOS and the web.
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
@@ -1721,8 +1723,7 @@ impl App {
                     // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
                     // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
                     // where DispatchTree::root_node_id asserts on empty nodes
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
+                    window.draw(cx);
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
@@ -2070,7 +2071,7 @@ impl App {
 
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     #[deprecated(
         since = "0.4.0",
         note = "use read_clipboard(ClipboardKind::Primary) instead"
@@ -2081,7 +2082,7 @@ impl App {
 
     /// Writes data to the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     #[deprecated(
         since = "0.4.0",
         note = "use write_clipboard(ClipboardKind::Primary, item) instead"
@@ -2414,55 +2415,59 @@ impl App {
     /// such as notifying observers, emitting events, etc. Effects can themselves
     /// cause effects, so we continue looping until all effects are processed.
     fn flush_effects(&mut self) {
-        loop {
-            self.release_dropped_entities();
-            self.release_dropped_focus_handles();
-            if let Some(effect) = self.pending_effects.pop_front() {
-                match effect {
-                    Effect::Notify { emitter } => {
-                        self.apply_notify_effect(emitter);
+        self.event_arena.begin_scope();
+        {
+            let mut this = DropGuard::new(&mut *self, |app| app.event_arena.end_scope());
+            loop {
+                this.release_dropped_entities();
+                this.release_dropped_focus_handles();
+                if let Some(effect) = this.pending_effects.pop_front() {
+                    match effect {
+                        Effect::Notify { emitter } => {
+                            this.apply_notify_effect(emitter);
+                        }
+
+                        Effect::Emit {
+                            emitter,
+                            event_type,
+                            event,
+                        } => this.apply_emit_effect(emitter, event_type, &*event),
+
+                        Effect::RefreshWindows => {
+                            this.apply_refresh_effect();
+                        }
+
+                        Effect::NotifyGlobalObservers { global_type } => {
+                            this.apply_notify_global_observers_effect(global_type);
+                        }
+
+                        Effect::Defer { callback } => {
+                            this.apply_defer_effect(callback);
+                        }
+                        Effect::EntityCreated {
+                            entity,
+                            tid,
+                            window,
+                        } => {
+                            this.apply_entity_created_effect(entity, tid, window);
+                        }
+                    }
+                } else {
+                    for window in this.windows.values_mut().flatten() {
+                        window.reap_dropped_images();
+                        if window.invalidator.is_dirty()
+                            || window.needs_present.get()
+                            || !window.next_frame_callbacks.borrow().is_empty()
+                        {
+                            window.platform_window.schedule_frame();
+                        }
                     }
 
-                    Effect::Emit {
-                        emitter,
-                        event_type,
-                        event,
-                    } => self.apply_emit_effect(emitter, event_type, &*event),
-
-                    Effect::RefreshWindows => {
-                        self.apply_refresh_effect();
-                    }
-
-                    Effect::NotifyGlobalObservers { global_type } => {
-                        self.apply_notify_global_observers_effect(global_type);
-                    }
-
-                    Effect::Defer { callback } => {
-                        self.apply_defer_effect(callback);
-                    }
-                    Effect::EntityCreated {
-                        entity,
-                        tid,
-                        window,
-                    } => {
-                        self.apply_entity_created_effect(entity, tid, window);
-                    }
+                    break;
                 }
-            } else {
-                for window in self.windows.values_mut().flatten() {
-                    window.reap_dropped_images();
-                    if window.invalidator.is_dirty()
-                        || window.needs_present.get()
-                        || !window.next_frame_callbacks.borrow().is_empty()
-                    {
-                        window.platform_window.schedule_frame();
-                    }
-                }
-
-                self.event_arena.clear();
-                break;
             }
         }
+        self.event_arena.clear();
     }
 
     /// Repeatedly called during `flush_effects` to release any entities whose
@@ -4440,5 +4445,83 @@ mod test {
         });
         let read = cx.update(|cx| cx.read_from_clipboard_async());
         assert_eq!(read.await, Ok(Some(item("standard"))));
+    }
+
+    #[gpui::test]
+    fn shutdown_during_emit_keeps_event_alive(cx: &mut TestAppContext) {
+        use crate::EventEmitter;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Emitter;
+        struct Payload {
+            text: String,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Overwrite([usize; 8]);
+
+        impl EventEmitter<Payload> for Emitter {}
+        impl EventEmitter<Overwrite> for Emitter {}
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let second_subscriber_ran = Arc::new(AtomicBool::new(false));
+        let overwrite_received = Arc::new(AtomicBool::new(false));
+
+        let emitter = cx.new(|_| Emitter);
+
+        cx.update(|cx| {
+            let emitter_for_first = emitter.clone();
+            let dropped_for_first = dropped.clone();
+            cx.subscribe(&emitter, move |_emitter, payload: &Payload, cx| {
+                assert!(!dropped_for_first.load(Ordering::SeqCst));
+                cx.shutdown();
+                assert!(
+                    !dropped_for_first.load(Ordering::SeqCst),
+                    "event was dropped while still borrowed by subscriber"
+                );
+                emitter_for_first.update(cx, |_, cx| {
+                    cx.emit(Overwrite([0x4141_4141_4141_4141usize; 8]));
+                });
+                assert_eq!(payload.text, "hello world from heap allocation");
+            })
+            .detach();
+
+            let dropped_for_second = dropped.clone();
+            let second_subscriber_ran = second_subscriber_ran.clone();
+            cx.subscribe(&emitter, move |_emitter, payload: &Payload, _cx| {
+                assert!(!dropped_for_second.load(Ordering::SeqCst));
+                assert_eq!(payload.text, "hello world from heap allocation");
+                second_subscriber_ran.store(true, Ordering::SeqCst);
+            })
+            .detach();
+
+            let overwrite_received = overwrite_received.clone();
+            cx.subscribe(&emitter, move |_emitter, event: &Overwrite, _cx| {
+                assert_eq!(event.0, [0x4141_4141_4141_4141usize; 8]);
+                overwrite_received.store(true, Ordering::SeqCst);
+            })
+            .detach();
+
+            emitter.update(cx, |_, cx| {
+                cx.emit(Payload {
+                    text: "hello world from heap allocation".into(),
+                    dropped: dropped.clone(),
+                });
+            });
+        });
+
+        assert!(second_subscriber_ran.load(Ordering::SeqCst));
+        assert!(overwrite_received.load(Ordering::SeqCst));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "event should be dropped once the outermost flush_effects completes"
+        );
     }
 }

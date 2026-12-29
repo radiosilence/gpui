@@ -7,11 +7,11 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, ClipboardKind, Context, CursorStyle, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    KeyBinding, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WindowBounds, WindowOptions, actions, black, div, fill, hsla,
-    opaque_grey, point, prelude::*, px, relative, rgb, rgba, size, white, yellow,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId,
+    Hsla, KeyBinding, Keystroke, LayoutId, LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, black, div, fill,
+    hsla, opaque_grey, point, prelude::*, px, relative, rgb, rgba, size, white, yellow,
 };
 use gpui_platform::application;
 use unicode_segmentation::*;
@@ -45,9 +45,14 @@ struct TextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedLine>,
+    last_layout: Option<InputLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+}
+
+struct InputLine {
+    shaped: ShapedLine,
+    font: Font,
 }
 
 impl TextInput {
@@ -210,7 +215,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.shaped.closest_index_for_x(position.x - bounds.left())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -290,6 +295,42 @@ impl TextInput {
         self.is_selecting = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    fn text_runs(&self, len: usize, font: Font, color: Hsla) -> Vec<TextRun> {
+        let run = TextRun {
+            len,
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let Some(marked_range) = &self.marked_range else {
+            return vec![run];
+        };
+        [
+            TextRun {
+                len: marked_range.start,
+                ..run.clone()
+            },
+            TextRun {
+                len: marked_range.end - marked_range.start,
+                underline: Some(UnderlineStyle {
+                    color: Some(color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..run.clone()
+            },
+            TextRun {
+                len: len - marked_range.end,
+                ..run
+            },
+        ]
+        .into_iter()
+        .filter(|run| run.len > 0)
+        .collect()
     }
 }
 
@@ -419,21 +460,36 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
+        if self.content.is_empty() {
+            return Some(Bounds::new(bounds.origin, size(px(0.), bounds.size.height)));
         }
+
+        let InputLine { shaped, font } = self.last_layout.as_ref()?;
+        // An IME can request bounds after changing the text, before the next paint.
+        let refreshed_layout;
+        let layout: &LineLayout = if shaped.text == self.content {
+            shaped
+        } else {
+            let runs = self.text_runs(self.content.len(), font.clone(), black());
+            refreshed_layout = window.text_system().layout_line(
+                self.content.clone(),
+                shaped.font_size,
+                &runs,
+                None,
+            );
+            &refreshed_layout
+        };
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + layout.x_for_index(range.start),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + layout.x_for_index(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -458,7 +514,7 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
-        let last_layout = self.last_layout.as_ref()?;
+        let last_layout = &self.last_layout.as_ref()?.shaped;
 
         if last_layout.text != self.content {
             return None;
@@ -473,7 +529,7 @@ struct TextElement {
 }
 
 struct PrepaintState {
-    line: Option<ShapedLine>,
+    line: Option<InputLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -524,41 +580,8 @@ impl Element for TextElement {
             (content, style.color)
         };
 
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked_range.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked_range.end - marked_range.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked_range.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
-
+        let font = style.font();
+        let runs = input.text_runs(display_text.len(), font.clone(), text_color);
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window
             .text_system()
@@ -595,7 +618,7 @@ impl Element for TextElement {
             )
         };
         PrepaintState {
-            line: Some(line),
+            line: Some(InputLine { shaped: line, font }),
             cursor,
             selection,
         }
@@ -620,16 +643,18 @@ impl Element for TextElement {
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
         }
-        let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
+        let layout = prepaint.line.take().unwrap();
+        layout
+            .shaped
+            .paint(
+                bounds.origin,
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -638,7 +663,7 @@ impl Element for TextElement {
         }
 
         self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(line);
+            input.last_layout = Some(layout);
             input.last_bounds = Some(bounds);
         });
     }
@@ -854,7 +879,7 @@ pub fn start() {
 #[cfg(feature = "test-support")]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{PlatformWindow, TestAppContext};
 
     fn input(content: &'static str, cx: &mut Context<TextInput>) -> TextInput {
         TextInput {
@@ -909,6 +934,42 @@ mod tests {
                 assert_eq!(input.selected_range, 1..1);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn ime_bounds_follow_composition_before_the_next_frame(cx: &mut TestAppContext) {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
+            let mut input = input("", cx);
+            input.placeholder = "Type here...".into();
+            input
+        });
+        view.update_in(&mut cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+        });
+        cx.run_frame();
+
+        let input_bounds = view.update(&mut cx, |input, _| input.last_bounds.unwrap());
+        let mut platform = cx.platform_window();
+        let mut handler = platform.take_input_handler().unwrap();
+        let empty_caret = handler.bounds_for_range(0..0);
+        handler.replace_and_mark_text_in_range(None, "あ", Some(1..1));
+        let composing_caret = handler.bounds_for_range(1..1);
+        platform.set_input_handler(handler);
+        cx.run_frame();
+
+        let mut handler = platform.take_input_handler().unwrap();
+        let painted_caret = handler.bounds_for_range(1..1).unwrap();
+        platform.set_input_handler(handler);
+
+        assert_eq!(
+            empty_caret,
+            Some(Bounds::new(
+                input_bounds.origin,
+                size(px(0.), input_bounds.size.height)
+            ))
+        );
+        assert!(painted_caret.left() > input_bounds.left());
+        assert_eq!(composing_caret, Some(painted_caret));
     }
 
     #[gpui::test]

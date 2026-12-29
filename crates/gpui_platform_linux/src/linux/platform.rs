@@ -46,6 +46,8 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+
+#[cfg(feature = "keyring")]
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -581,10 +583,10 @@ impl Drop for LinuxPlatform {
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
-            os: if cfg!(target_os = "freebsd") {
-                gpui::OperatingSystem::FreeBsd
-            } else {
-                gpui::OperatingSystem::Linux
+            os: std::cfg_select! {
+                target_os = "freebsd" => gpui::OperatingSystem::FreeBsd,
+                target_os = "illumos" => gpui::OperatingSystem::Illumos,
+                target_os = "linux" => gpui::OperatingSystem::Linux,
             },
             target: gpui::PlatformTarget::Native,
         }
@@ -827,7 +829,13 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), options);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
+        let (identifier, directory) = (
+            self.connection.borrow().window_identifier(),
+            portal_starting_directory(
+                options.starting_directory,
+                &self.foreground_executor().background_executor(),
+            ),
+        );
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
@@ -839,6 +847,8 @@ impl Platform for LinuxPlatform {
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                    .current_folder::<PathBuf>(directory.await)
+                    .unwrap_or_default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
@@ -1049,6 +1059,12 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.auto_hide_scrollbars)
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn write_credentials(&self, _key: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         let key = key.to_string();
         let username = username.to_string();
@@ -1069,6 +1085,12 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn read_credentials(&self, _key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
@@ -1092,6 +1114,12 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn delete_credentials(&self, _key: &str) -> Task<Result<()>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
         let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
@@ -1149,6 +1177,32 @@ impl Platform for LinuxPlatform {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+#[cfg(not(feature = "keyring"))]
+fn keyring_disabled<T>() -> Task<Result<T>> {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "credential storage is unsupported without the `keyring` feature",
+    );
+    Task::ready(Err(error.into()))
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn portal_starting_directory(
+    directory: Option<PathBuf>,
+    executor: &BackgroundExecutor,
+) -> Task<Option<PathBuf>> {
+    let Some(directory) = directory else {
+        return Task::ready(None);
+    };
+    executor.spawn_blocking(move || {
+        // The portal runs in a different process. Resolve relative paths here
+        // and omit the hint if the directory can't be opened.
+        let directory = std::path::absolute(directory).ok()?;
+        directory.read_dir().ok()?;
+        Some(directory)
+    })
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
@@ -1742,7 +1796,29 @@ async fn await_idle_sleep_prevention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[gpui::test]
+    async fn portal_starting_directory_uses_absolute_readable_folders(
+        executor: BackgroundExecutor,
+    ) {
+        assert_eq!(
+            portal_starting_directory(Some(PathBuf::from(".")), &executor).await,
+            Some(env::current_dir().unwrap())
+        );
+
+        let file = env::current_exe().unwrap();
+        for directory in [
+            None,
+            Some(file.join("missing")),
+            Some(file),
+            Some(PathBuf::from("bad\0path")),
+        ] {
+            assert_eq!(portal_starting_directory(directory, &executor).await, None);
+        }
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
@@ -1869,6 +1945,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
@@ -2174,6 +2251,33 @@ mod display_mode_tests {
         );
     }
 
+    #[cfg(not(feature = "keyring"))]
+    #[test]
+    fn credentials_are_unsupported_without_keyring() {
+        run_scenario(
+            "credentials_are_unsupported_without_keyring",
+            WindowingModes::HEADLESS,
+            |cx| {
+                Box::pin(async move {
+                    let key = "com.example.app:test";
+                    let write = cx.update(|cx| cx.write_credentials(key, "alice", b"test"));
+                    let read = cx.update(|cx| cx.read_credentials(key));
+                    let delete = cx.update(|cx| cx.delete_credentials(key));
+
+                    for error in [
+                        write.await.unwrap_err(),
+                        read.await.unwrap_err(),
+                        delete.await.unwrap_err(),
+                    ] {
+                        let error = error.downcast::<std::io::Error>().unwrap();
+                        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+                        assert!(error.to_string().contains("keyring"));
+                    }
+                })
+            },
+        );
+    }
+
     #[test]
     fn display_modes_limit_switching() {
         run_scenario(
@@ -2209,7 +2313,10 @@ mod display_mode_tests {
 
     type Scenario = fn(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()>;
 
-    pub(super) fn run_app(platform: Rc<LinuxPlatform>, scenario: Scenario) {
+    pub(super) fn run_app(
+        platform: Rc<LinuxPlatform>,
+        scenario: impl FnOnce(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> + 'static,
+    ) {
         let completed = Rc::new(Cell::new(false));
         Application::with_platform(platform)
             .with_quit_mode(QuitMode::Explicit)

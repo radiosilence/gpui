@@ -1,7 +1,10 @@
 use crate::{
     desktop::window_options,
     test,
-    transition::{change_bounds, open_managed_window, open_window, open_with_options},
+    transition::{
+        change_bounds, open_managed_window, open_window, open_with_options,
+        wait_for_wayland_presentation,
+    },
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -149,6 +152,25 @@ async fn successive_resize_bursts_apply_the_last_request(cx: &mut AsyncApp) {
         .await;
         sizes.reverse();
     }
+}
+
+#[test]
+async fn window_survives_an_empty_resize(cx: &mut AsyncApp) {
+    let handle = open_window(cx).await;
+    handle
+        .update(cx, |_, window, _| window.resize(Size::default()))
+        .unwrap();
+    // A Wayland compositor disconnects the app if it receives an empty size.
+    wait_for_wayland_presentation(handle, cx).await;
+    let requested = size(px(480.), px(320.));
+    change_size(
+        handle,
+        requested,
+        Window::viewport_size,
+        |window| window.resize(requested),
+        cx,
+    )
+    .await;
 }
 
 #[test]

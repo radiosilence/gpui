@@ -61,6 +61,7 @@ The inputs and the expected behavior are the same; the IDs don't have to be.
 | What the test needs | Where to put it |
 | --- | --- |
 | GPUI logic that doesn't depend on an OS implementation | Next to the code it exercises. Use `#[test]` for pure logic or `#[gpui::test]` for a test app, simulated input or deterministic scheduling. |
+| Whether a macro's output compiles, or the error it reports | Add a case to [ui/pass/ or ui/fail/](./crates/gpui_macros/tests/ui/). Passing cases also run, so `main` can assert on the result. Write or update the expected errors with `TRYBUILD=overwrite cargo test -p gpui-macros --test ui`, including after a toolchain update. |
 | A real text system or renderer, without a window | Extend [text_system.rs](./crates/gpui_platform/tests/text_system.rs) or [renderer.rs](./crates/gpui_platform/tests/renderer.rs). For another platform feature, add a sibling suite if it doesn't need an event loop. |
 | A real desktop window or event loop | Add a case under [native/](./crates/gpui_platform/tests/native/). Import `crate::test` and use `#[test]`. Async cases can take `&mut AsyncApp`. |
 | A guarantee unique to one OS, or a test requiring native APIs or tools | Write a unit test in the backend crate. For AppKit cases that require the process main thread, use [macOS native tests](./crates/gpui_platform_macos/tests/native/). |

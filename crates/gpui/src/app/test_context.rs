@@ -1446,6 +1446,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: true,
+                starting_directory: Some(PathBuf::from("/projects")),
                 prompt: None,
             })
         });
@@ -1456,6 +1457,7 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.starting_directory, Some(PathBuf::from("/projects")));
                 Some(selected)
             }
         });
@@ -1472,11 +1474,15 @@ mod tests {
                 files: true,
                 directories: false,
                 multiple: false,
+                starting_directory: None,
                 prompt: None,
             })
         });
 
-        cx.platform().simulate_path_prompt_response(|_options| None);
+        cx.platform().simulate_path_prompt_response(|options| {
+            assert!(options.starting_directory.is_none());
+            None
+        });
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);

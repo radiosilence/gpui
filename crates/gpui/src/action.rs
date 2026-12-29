@@ -67,7 +67,7 @@ macro_rules! actions {
 ///
 /// The derive macro for `Action` requires that the type implement `Clone` and `PartialEq`. It also
 /// requires `serde::Deserialize` and `schemars::JsonSchema` unless `#[action(no_json)]` is
-/// specified or the action is a unit struct.
+/// specified or the action is a struct without fields.
 ///
 /// Multiple arguments separated by commas may be specified in `#[action(...)]`:
 ///
