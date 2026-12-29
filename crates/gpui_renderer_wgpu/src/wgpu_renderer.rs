@@ -1171,7 +1171,7 @@ impl WgpuRendererCore {
                 &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
-                    write_mask: wgpu::ColorWrites::COLOR,
+                    write_mask: wgpu::ColorWrites::ALL,
                 })],
                 false,
                 subpixel_module,
@@ -4302,6 +4302,95 @@ fn shade(position: vec2<f32>, size: vec2<f32>, time: f32, u: array<vec4<f32>, 20
             let whole = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
             assert!(close(&whole, &moved), "covered: {covered}, moved");
         }
+        Ok(())
+    }
+
+    // Subpixel text drawn into a layer group is there once the group is
+    // composed: its texture starts clear, so the text brings its own alpha.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subpixel_text_in_a_layer_group_is_composed() -> anyhow::Result<()> {
+        let _gpu = crate::use_gpu_alone();
+        static IDENTITY: gpui::ShaderProgram = gpui::ShaderProgram {
+            name: "test-group-identity",
+            msl: "",
+            wgsl: r#"
+fn shade(position: vec2<f32>, size: vec2<f32>, time: f32, u: array<vec4<f32>, 20>, tile: vec4<f32>) -> vec4<f32> {
+    let c = sample_image(tile, position / size);
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(c.rgb / c.a, c.a);
+}
+"#,
+            prepare: None,
+        };
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        if !renderer.core.dual_source_blending {
+            eprintln!("skipped: the adapter has no dual source blending, so no subpixel text");
+            return Ok(());
+        }
+        // Covered whole, covered in green alone, and not covered, 8 pixels each.
+        let mut texels = Vec::new();
+        for _ in 0..8 {
+            for coverage in [[255, 255, 255, 255], [0, 255, 0, 255], [0; 4]] {
+                texels.extend(coverage.repeat(8));
+            }
+        }
+        let key = gpui::AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(0),
+            font_size: gpui::px(16.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((device_size(24, 8), texels.clone().into())))
+            })?
+            .expect("a tile");
+        let scene = |grouped: bool| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::blue()));
+            if grouped {
+                scene.push_group();
+            }
+            let at = solid_quad(8.0, 8.0, 24.0, 8.0, gpui::white());
+            scene.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                bounds: at.bounds,
+                content_mask: at.content_mask,
+                color: gpui::white(),
+                transformation: gpui::TransformationMatrix::unit(),
+            });
+            if grouped {
+                let mut compose =
+                    shader_at(4.0, 4.0, 40.0, 20.0, &Arc::new(gpui::ShaderUniforms::new()));
+                compose.program = &IDENTITY;
+                scene.pop_group(compose);
+            }
+            scene.finish();
+            scene
+        };
+        let plain = renderer.render_scene_to_image(&scene(false), device_size(64, 32))?;
+        let grouped = scene(true);
+        let whole = renderer.render_scene_to_image(&grouped, device_size(64, 32))?;
+        let composed = renderer.compose_scene_to_image(&grouped, device_size(64, 32))?;
+        assert!(close(&whole, &composed));
+        for (what, x) in [("covered", 12), ("clear", 28)] {
+            assert_eq!(plain.get_pixel(x, 12), whole.get_pixel(x, 12), "{what}");
+        }
+        assert_eq!(whole.get_pixel(12, 12), Pixel([255; 4]));
+        let Pixel([_, green, ..]) = whole.get_pixel(20, 12);
+        assert_eq!(green, 255, "the subpixel covered alone is drawn");
+        // The window stays opaque under text drawn straight onto it.
+        assert!(plain.as_raw().chunks(4).all(|pixel| pixel[3] == 255));
         Ok(())
     }
 
