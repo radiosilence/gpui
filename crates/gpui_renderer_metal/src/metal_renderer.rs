@@ -2519,6 +2519,19 @@ impl PresentPlan {
             .any(|uniforms| uniforms.is_live(at) || uniforms.wants_present(at))
     }
 
+    /// How long a shader the frame draws lets the window wait for its next
+    /// present at `at`, layer groups' included
+    /// ([`gpui::ShaderUniforms::present_cadence`]): the shortest, and `None`
+    /// while all rest.
+    pub fn shader_cadence(&self, at: std::time::Instant) -> Option<std::time::Duration> {
+        self.shaders
+            .iter()
+            .map(|shader| &shader.uniforms)
+            .chain(&self.group_uniforms)
+            .filter_map(|uniforms| uniforms.present_cadence(at))
+            .min()
+    }
+
     /// Whether the present at `at` into a drawable of `width` by `height`
     /// can be let go: the frame's shaders, layer groups' included, move with
     /// none due, each paced and short of its interval, no layer group is

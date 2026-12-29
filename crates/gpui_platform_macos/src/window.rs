@@ -2567,11 +2567,11 @@ impl PlatformWindow for MacWindow {
         }
     }
 
-    fn wake_for_present(&self) -> bool {
+    fn wake_for_present(&self, fastest: gpui::FrameCadence) -> bool {
         let Some(presents) = self.3.as_ref().filter(|presents| presents.planned()) else {
             return false;
         };
-        presents.wake_for_present();
+        presents.wake_for_present(fastest);
         true
     }
 

@@ -1324,6 +1324,9 @@ pub struct Window {
     /// [`crate::dynamic_colors_generation`] when a present was last asked
     /// for, and the colour table then: which colours have changed since.
     dynamic_colors_asked: RefCell<(u64, Vec<f32>)>,
+    /// The least time the window's frame limits leave between its frames, as
+    /// the latest frame request found them.
+    frame_limit: Rc<Cell<Option<Duration>>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1808,6 +1811,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        let frame_limit = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
             cx.background_executor().now(),
@@ -1975,6 +1979,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            let latest_frame_limit = frame_limit.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2054,6 +2059,7 @@ impl Window {
                     thermal_state,
                     power_mode,
                 );
+                latest_frame_limit.set(frame_limit);
 
                 let present_at = request_frame_options
                     .present_at
@@ -2619,6 +2625,7 @@ impl Window {
             present_at: Cell::new(Instant::now()),
             dynamic_colors_moved: Cell::new(false),
             dynamic_colors_asked: RefCell::new(dynamic_colors_now()),
+            frame_limit,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -5620,7 +5627,8 @@ impl Window {
     /// changed is shown with them. Wakes a parked window; a hidden or
     /// occluded one stays asleep. While only paced shaders move
     /// ([`ShaderUniforms::set_present_interval`](crate::ShaderUniforms::set_present_interval)),
-    /// the platform may show it at its next paced frame. Callable from the
+    /// the platform may show it at its next paced frame, and the window's
+    /// frame limits hold it as they hold frames. Callable from the
     /// window's thread; a write to a shader's uniforms from another thread
     /// asks for the present its own way, through the window's waker.
     ///
@@ -5639,7 +5647,8 @@ impl Window {
         if layers_change {
             self.dynamic_colors_moved.set(true);
         }
-        if layers_change || !self.platform_window.wake_for_present() {
+        let fastest = FrameCadence::every(self.frame_limit.get().unwrap_or_default());
+        if layers_change || !self.platform_window.wake_for_present(fastest) {
             self.invalidator.wake_platform();
         }
     }

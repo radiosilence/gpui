@@ -216,10 +216,11 @@ impl PresentThreadLink {
         PresentThread::get().perform(move || link.setPaused(paused));
     }
 
-    /// Asks the link for `range`, the rates a paced cadence wants.
-    pub fn set_frame_rate_range(&self, range: CAFrameRateRange) {
+    /// Runs `work` with the link on the present thread, between its ticks
+    /// and in order with what else is asked of it.
+    pub fn perform(&self, work: impl FnOnce(&CADisplayLink) + 'static) {
         let link = self.link.clone();
-        PresentThread::get().perform(move || link.setPreferredFrameRateRange(range));
+        PresentThread::get().perform(move || work(&link));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -399,7 +400,9 @@ pub fn frame_rate_range(cadence: FrameCadence) -> Option<CAFrameRateRange> {
 /// colour set turning. At most a twentieth of a second late, it is shown
 /// without the link going back to every refresh, and so a shader written
 /// as often as it is paced, as level meters are, never flips the rate.
-const PRESENT_PACE: Duration = Duration::from_millis(50);
+/// A link that was sped up for a present keeps on for as long after it, so
+/// writes that follow each other do not flip it either.
+pub const PRESENT_PACE: Duration = Duration::from_millis(50);
 
 /// Whether a window wanting frames at `cadence` can wait for its next
 /// paced frame to show a present asked for with no frame drawn, rather

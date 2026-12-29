@@ -911,10 +911,13 @@ impl IosWindowState {
 
     /// Asks the display link for a present with no frame drawn, which the
     /// window's paced cadence may serve: the link keeps a quick enough pace,
-    /// and runs at every refresh again from a slow one or from rest.
-    pub(super) fn wake_for_present(&self) {
-        if !self.in_frame.get() && !paces_presents(self.frame_cadence.get()) {
-            self.frame_cadence.set(FrameCadence::EveryRefresh);
+    /// and runs at `fastest` from a slow one or from rest, until the window's
+    /// next frame paces it again.
+    pub(super) fn wake_for_present(&self, fastest: FrameCadence) {
+        let cadence = self.frame_cadence.get();
+        let keeps = cadence == FrameCadence::EveryRefresh || paces_presents(cadence);
+        if !self.in_frame.get() && !keeps {
+            self.frame_cadence.set(fastest);
         }
         if let Some(platform) = self.platform.upgrade() {
             platform.application.wake_display_link();
@@ -1380,8 +1383,8 @@ impl PlatformWindow for IosWindow {
         self.frame_cadence.set(cadence);
     }
 
-    fn wake_for_present(&self) -> bool {
-        self.state.wake_for_present();
+    fn wake_for_present(&self, fastest: FrameCadence) -> bool {
+        self.state.wake_for_present(fastest);
         true
     }
 
